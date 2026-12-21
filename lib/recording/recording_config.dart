@@ -1,28 +1,28 @@
 import 'package:shared_preferences/shared_preferences.dart';
 
-/// Настройки непрерывной записи разговора кусками.
+/// Настройки непрерывной записи консультации для 4sell «Свет» v1.
 ///
-/// Сейчас куски уходят в тестовый приёмник на prons.kz
-/// (/ajax/offlinesvet/rec_test/rec.php). Когда 4sell пришлёт новый
-/// endpoint и ключ — меняется только RecordingApi / этот адрес, сама
-/// запись, нарезка и очередь остаются как есть.
+/// Приложение ходит НЕ в 4sell напрямую, а в прокси на prons.kz: там лежат
+/// адрес стенда 4sell и ключ X-API-Key (ключ в сборку не попадает — так
+/// требует README 4sell). Сменить стенд 4sell = поправить файл на сервере,
+/// новая сборка не нужна. Сам адрес прокси можно переопределить при сборке:
+///   --dart-define=FOURSELL_PROXY=https://.../api.php
 class RecordingConfig {
   RecordingConfig._();
 
   static const String endpoint = String.fromEnvironment(
-    'REC_ENDPOINT',
-    defaultValue: 'https://prons.kz/ajax/offlinesvet/rec_test/rec.php',
+    'FOURSELL_PROXY',
+    defaultValue: 'https://prons.kz/ajax/offlinesvet/foursell/api.php',
   );
 
-  /// Длина куска по умолчанию. Сервер возвращает актуальное значение в
-  /// ответ на session_started — оно запоминается и применяется со
-  /// следующей записи (5/10/15 с меняются без новой сборки).
+  /// Длина куска. 4sell принимает WAV до 1 МиБ: 16 кГц × 16 бит × моно =
+  /// 32 000 байт/с, 10 с ≈ 320 КБ, максимум 30 с ≈ 960 КБ.
   static const int defaultChunkSeconds =
       int.fromEnvironment('REC_CHUNK_SECONDS', defaultValue: 10);
+  static const int maxChunkSeconds = 30;
 
-  /// WAV PCM 16-bit моно. 48 кГц — родной формат 4sell (≈0,94 МБ на 10 с).
-  static const int sampleRate =
-      int.fromEnvironment('REC_SAMPLE_RATE', defaultValue: 48000);
+  /// WAV PCM 16 кГц, 16 бит, моно — формат из контракта 4sell.
+  static const int sampleRate = 16000;
   static const int numChannels = 1;
   static const int bytesPerSample = 2;
   static int get bytesPerSecond => sampleRate * numChannels * bytesPerSample;
@@ -33,17 +33,18 @@ class RecordingConfig {
   /// Хвост короче этого при остановке не отправляем (щелчок кнопки).
   static const Duration minTail = Duration(milliseconds: 500);
 
+  /// Как часто спрашивать у 4sell подсказки и предложения по полям
+  /// (4sell просит 1–2 с для совместного теста).
+  static const Duration resultsPollInterval = Duration(seconds: 2);
+
+  /// Сколько ещё опрашивать результаты после остановки записи.
+  static const Duration resultsAfterStop = Duration(minutes: 10);
+
   static const _chunkKey = 'rec_chunk_seconds';
 
   static Future<int> chunkSeconds() async {
     final prefs = await SharedPreferences.getInstance();
     final v = prefs.getInt(_chunkKey) ?? defaultChunkSeconds;
-    return v.clamp(3, 60);
-  }
-
-  static Future<void> saveServerChunkSeconds(int seconds) async {
-    if (seconds < 3 || seconds > 60) return;
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setInt(_chunkKey, seconds);
+    return v.clamp(3, maxChunkSeconds);
   }
 }

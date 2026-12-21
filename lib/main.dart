@@ -10,6 +10,8 @@ import 'package:offlinesvet/cart/cart_local_store.dart';
 import 'package:offlinesvet/recording/recording_upload_queue.dart';
 import 'package:offlinesvet/common/call_recording_service.dart';
 import 'package:offlinesvet/recording/recording_stage_aware.dart';
+import 'package:offlinesvet/recording/assist_overlay.dart';
+import 'package:offlinesvet/recording/diag_log.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -31,8 +33,10 @@ void main() async {
   // Записи старого формата, не доехавшие до 4sell в прошлый запуск.
   FourSellUploadQueue.instance.restore();
 
-  // Куски непрерывной записи, не отправленные в прошлый запуск; затем
-  // закрываем сессию, если приложение закрыли посреди записи.
+  // Неотправленное в 4sell с прошлого запуска; затем закрываем
+  // консультацию, если приложение закрыли посреди записи.
+  // Журнал совместного теста 4sell — включается в Меню → «Диагностика 4sell».
+  DiagLog.instance.load();
   RecordingUploadQueue.instance.restore().then(
       (_) => CallRecordingService.instance.recoverInterruptedSession());
 
@@ -45,5 +49,8 @@ void main() async {
     routes: routes,
     // Этап консультации при возврате на экран кнопкой «Назад».
     navigatorObservers: [recordingRouteObserver],
+    navigatorKey: appNavigatorKey,
+    // Кнопка подсказок 4sell поверх всех экранов, пока идёт запись.
+    builder: (context, child) => FsAssistHost(child: child),
   ));
 }

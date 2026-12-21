@@ -5,6 +5,7 @@ import 'package:offlinesvet/catalog/widgets/category_thumbnail.dart';
 import 'package:offlinesvet/repositories/products/products.dart';
 import 'package:offlinesvet/learning/web_pages.dart';
 import 'package:offlinesvet/learning/reports_screens.dart';
+import 'package:offlinesvet/recording/diag_screen.dart';
 
 class MenuScreen extends StatelessWidget {
   final List<Section> sections;
@@ -164,6 +165,14 @@ class MenuScreen extends StatelessWidget {
               ];
               return Column(children: [for (final w in items) ...[_divider(), w]]);
             },
+          ),
+
+          _divider(),
+          // Журнал совместного теста с 4sell (запись консультаций).
+          _MenuItem(
+            icon: Icons.bug_report_outlined,
+            label: 'Диагностика 4sell',
+            onTap: () => _push(context, const FsDiagScreen()),
           ),
 
           const SizedBox(height: 16),

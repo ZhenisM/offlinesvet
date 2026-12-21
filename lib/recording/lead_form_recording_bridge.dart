@@ -1,26 +1,25 @@
 import 'dart:async';
 import 'package:offlinesvet/common/call_recording_service.dart';
 import 'package:offlinesvet/customer/lead_form/lead_form_model.dart';
-import 'package:offlinesvet/recording/lead_form_fields.dart';
+import 'package:offlinesvet/recording/consultation_results.dart';
+import 'package:offlinesvet/recording/foursell_fields.dart';
 
-/// Связывает анкету лида с записью разговора: отправляет в консультацию
-/// изменения полей (field_changed) и этап — «Данные клиента» /
-/// «Выявление потребности».
+/// Связывает анкету лида с консультацией 4sell:
+/// - ручные правки полей → field_updated (source=manual, версия +1);
+/// - этап «Данные клиента» → «Выявление потребности» (только вперёд);
+/// - автозаполнение и принятые предложения 4sell → обратно в анкету.
 ///
 /// Анкета меняет данные разными путями (чипы, шторки выбора, текстовые
-/// поля без notifyListeners), поэтому мост не встраивается в каждый виджет,
-/// а раз в полсекунды сравнивает снимок полей с отправленным. Текст уходит,
-/// когда менеджер перестал печатать (значение не менялось [_settle]).
-class LeadFormRecordingBridge {
-  LeadFormRecordingBridge({
-    required this.data,
-    required this.extraFields,
-  });
+/// поля без notifyListeners), поэтому мост раз в полсекунды сравнивает
+/// снимок анкеты (в ключах 4sell) с состоянием полей консультации. Текст и
+/// числа уходят, когда менеджер перестал печатать ([_settle]).
+class LeadFormRecordingBridge implements FsFormTarget {
+  LeadFormRecordingBridge({required this.data, required this.extra});
 
   final LeadFormData data;
 
-  /// Поля вне LeadFormData: NAME, PHONE, TYPE_ID, COMMENTS.
-  final Map<String, String> Function() extraFields;
+  /// Имя и телефон (поля вне LeadFormData) + запись в них.
+  final FsExtra Function() extra;
 
   static const _tick = Duration(milliseconds: 500);
   // Текст уходит после паузы в 3 с — чтобы «dim → dmitr → dmitri» при
@@ -29,14 +28,13 @@ class LeadFormRecordingBridge {
 
   final _service = CallRecordingService.instance;
   Timer? _timer;
-  Map<String, String> _sent = {};
   final Map<String, ({String value, DateTime since})> _pending = {};
   bool _reachedNeeds = false;
 
   void start() {
     _timer?.cancel();
     _service.setStage(CallRecordingService.stageClientData, reason: 'lead_form_opened');
-    _sent = _snapshot();
+    ConsultationResults.instance.attachForm(this);
     _timer = Timer.periodic(_tick, (_) => _check(force: false));
   }
 
@@ -45,92 +43,62 @@ class LeadFormRecordingBridge {
     _timer?.cancel();
     _timer = null;
     _check(force: true);
+    ConsultationResults.instance.detachForm(this);
   }
 
   void _check({required bool force}) {
     if (!_service.isRecording.value) {
       _pending.clear();
-      _sent = _snapshot();
       return;
     }
     final now = DateTime.now();
-    final snap = _snapshot();
-    final keys = {..._sent.keys, ...snap.keys};
-    for (final k in keys) {
-      final v = snap[k] ?? '';
-      if (v == (_sent[k] ?? '')) {
+    final snap = fsSnapshot(data, extra());
+    final states = _service.fieldStates;
+    for (final e in snap.entries) {
+      final k = e.key;
+      final v = e.value;
+      // Значение, которого нет в вариантах 4sell, не отправляем.
+      if (v is FsUnrepresentable) {
         _pending.remove(k);
         continue;
       }
-      final p = _pending[k];
-      if (p == null || p.value != v) {
-        _pending[k] = (value: v, since: now);
-        if (!force) continue;
-      } else if (!force && now.difference(p.since) < _settle) {
+      final canon = fsCanon(v);
+      if (canon == fsCanon(states[k]?.value)) {
+        _pending.remove(k);
         continue;
       }
+      if (fsIsTyped(k) && !force) {
+        final p = _pending[k];
+        if (p == null || p.value != canon) {
+          _pending[k] = (value: canon, since: now);
+          continue;
+        }
+        if (now.difference(p.since) < _settle) continue;
+      }
       _pending.remove(k);
-      _sent[k] = v;
       _emit(k, v);
     }
   }
 
-  void _emit(String field, String value) {
-    // В анкете этап только идёт вперёд: если после потребностей менеджер
-    // вернулся и дописал возраст или психотип, это всё ещё «Выявление
-    // потребности», а не возврат к этапу 1 (иначе этап прыгает туда-сюда).
-    final isNeeds = !lfClientDataFields.contains(field);
-    if (isNeeds) _reachedNeeds = true;
-    final stage = _reachedNeeds
-        ? CallRecordingService.stageNeeds
-        : CallRecordingService.stageClientData;
-    final ids = value.isEmpty ? const <String>[] : value.split(',');
-    final isOption = lfOptions(field).isNotEmpty;
-    final Object? payload = value.isEmpty
-        ? null
-        : (ids.length > 1 ? ids : value);
-    final valueLabel = (isOption || field == 'TYPE_ID') && ids.isNotEmpty
-        ? ids.map((id) => _optionLabel(field, id)).join(', ')
-        : null;
-    () async {
-      await _service.setStage(stage, reason: 'field_changed');
-      await _service.onFieldChanged(
-        field: field,
-        label: lfFieldLabels[field],
-        value: payload,
-        valueLabel: valueLabel,
-      );
-    }();
+  void _emit(String key, Object? value) {
+    // Этап в анкете только идёт вперёд: если после потребностей менеджер
+    // дописал возраст — это всё ещё «Выявление потребности».
+    if (!fsClientDataKeys.contains(key)) _reachedNeeds = true;
+    final stage = _reachedNeeds ? CallRecordingService.stageNeeds : CallRecordingService.stageClientData;
+    // setStage для этих этапов выполняется синхронно — stage_changed встаёт
+    // в очередь раньше field_updated.
+    _service.setStage(stage, reason: 'field_changed');
+    _service.onFormFieldChanged(key, value);
   }
 
-  static String _optionLabel(String field, String id) {
-    if (field == 'TYPE_ID') return id == '1' ? 'Дизайнер' : 'Клиент';
-    for (final o in lfOptions(field)) {
-      if (o.id == id) return o.label;
-    }
-    return id;
-  }
+  // --- FsFormTarget: запись значений 4sell в анкету
 
-  /// Плоский снимок: код поля → строка (множественные — ID через запятую,
-  /// отсортированные, чтобы порядок кликов не считался изменением).
-  Map<String, String> _snapshot() {
-    final out = <String, String>{};
-    void put(String k, Object? v) {
-      if (v == null) return;
-      String s;
-      if (v is List) {
-        final items = v.map((e) => e is Map ? (e['VALUE'] ?? '').toString() : e.toString()).toList()..sort();
-        s = items.join(',');
-      } else {
-        s = v.toString().trim();
-      }
-      if (s.isNotEmpty) out[k] = s;
-    }
+  @override
+  bool isVisible(String key) => fsIsVisible(data, key);
 
-    data.leadFields().forEach(put);
-    data.contactFields().forEach(put);
-    put('WHAT_SOUGHT', data.whatSought);
-    extraFields().forEach(put);
-    return out;
+  @override
+  bool applyValue(String key, Object? value, {bool reveal = false}) {
+    _pending.remove(key);
+    return fsApply(data, extra(), key, value, reveal: reveal);
   }
 }

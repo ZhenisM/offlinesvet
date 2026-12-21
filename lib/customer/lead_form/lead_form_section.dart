@@ -231,6 +231,9 @@ class LeadFormSection extends StatelessWidget {
     required ValueChanged<String> onChanged,
   }) =>
       TextFormField(
+        // Пересоздаётся только при автозаполнении 4sell (externalRev),
+        // а не на каждый символ — фокус при наборе не теряется.
+        key: ValueKey('$hint#${data.externalRev}'),
         initialValue: initial,
         keyboardType: keyboard,
         inputFormatters: formatters,

@@ -121,6 +121,14 @@ class LeadFormData extends ChangeNotifier {
   void setSeparateStyle(bool v) { separateStyle = separateStyle == v ? null : v; notifyListeners(); }
   void touch() => notifyListeners();
 
+  /// Растёт, когда значения меняет не менеджер, а автозаполнение 4sell:
+  /// текстовые поля анкеты пересоздаются и показывают новые значения.
+  int externalRev = 0;
+  void markExternalChange() {
+    externalRev++;
+    notifyListeners();
+  }
+
   List<LfRoom> get selectedRooms => lfRooms.where((r) => rooms.contains(r.label)).toList();
   bool get extraLight => single[LfF.extraLight] == lfExtraLightYes;
 

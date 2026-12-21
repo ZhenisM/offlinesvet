@@ -4,25 +4,26 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:offlinesvet/recording/recording_api.dart';
-import 'package:offlinesvet/recording/recording_config.dart';
 
-/// Задача очереди: кусок записи или событие сессии.
+/// Задача очереди 4sell: открыть консультацию, кусок звука, событие,
+/// завершение. Всё уходит СТРОГО по порядку постановки — 4sell требует,
+/// чтобы консультация была открыта до кусков, а события шли по event_seq.
 class RecordingJob {
-  final String id; // для куска — "<session>:<seq>", для события — event_id
-  final String kind; // chunk | event
-  final String sessionId;
+  static const formatVersion = 2;
+
+  final String id; // open:<cid> | chunk_id | event_id | complete:<cid>
+  final String kind; // open | chunk | event | complete
+  final String consultationId;
   final String token; // токен менеджера на момент записи (планшет общий)
-  final DateTime at; // начало куска / время события
-  // chunk
-  final int? seq;
-  final int? durationMs;
+  final DateTime at;
+  /// Тело запроса 4sell (open / event / complete).
+  final Map<String, dynamic>? body;
+  /// chunk: JSON-текст metadata и путь к WAV.
+  final String? metadata;
   final String? filePath;
-  final String? fragmentId; // уникальный ID куска (UUID)
-  final String? cartId; // корзина, к которой относится кусок
-  final String? stage; // этап консультации на момент окончания куска
-  // event
-  final String? type;
-  final Map<String, dynamic>? data;
+  /// Для complete: корзина и ревизия на момент завершения (журнал).
+  final String? lastBasketId;
+  final int? lastRevision;
 
   int attempts;
   bool failed;
@@ -31,36 +32,31 @@ class RecordingJob {
   RecordingJob({
     required this.id,
     required this.kind,
-    required this.sessionId,
+    required this.consultationId,
     required this.token,
     required this.at,
-    this.seq,
-    this.durationMs,
+    this.body,
+    this.metadata,
     this.filePath,
-    this.fragmentId,
-    this.cartId,
-    this.stage,
-    this.type,
-    this.data,
+    this.lastBasketId,
+    this.lastRevision,
     this.attempts = 0,
     this.failed = false,
     this.lastError,
   });
 
   Map<String, dynamic> toJson() => {
+        'v': formatVersion,
         'id': id,
         'kind': kind,
-        'sessionId': sessionId,
+        'cid': consultationId,
         'token': token,
         'at': at.toIso8601String(),
-        'seq': seq,
-        'durationMs': durationMs,
+        'body': body,
+        'metadata': metadata,
         'filePath': filePath,
-        'fragmentId': fragmentId,
-        'cartId': cartId,
-        'stage': stage,
-        'type': type,
-        'data': data,
+        'lastBasketId': lastBasketId,
+        'lastRevision': lastRevision,
         'attempts': attempts,
         'failed': failed,
         'lastError': lastError,
@@ -69,26 +65,29 @@ class RecordingJob {
   factory RecordingJob.fromJson(Map<String, dynamic> j) => RecordingJob(
         id: j['id'] as String,
         kind: j['kind'] as String,
-        sessionId: j['sessionId'] as String,
+        consultationId: j['cid'] as String,
         token: j['token'] as String? ?? '',
         at: DateTime.parse(j['at'] as String),
-        seq: j['seq'] as int?,
-        durationMs: j['durationMs'] as int?,
+        body: (j['body'] as Map?)?.cast<String, dynamic>(),
+        metadata: j['metadata'] as String?,
         filePath: j['filePath'] as String?,
-        fragmentId: j['fragmentId'] as String?,
-        cartId: j['cartId'] as String?,
-        stage: j['stage'] as String?,
-        type: j['type'] as String?,
-        data: (j['data'] as Map?)?.cast<String, dynamic>(),
+        lastBasketId: j['lastBasketId'] as String?,
+        lastRevision: (j['lastRevision'] as num?)?.toInt(),
         attempts: j['attempts'] as int? ?? 0,
         failed: j['failed'] as bool? ?? false,
         lastError: j['lastError'] as String?,
       );
 }
 
-/// Очередь отправки кусков и событий — строго по порядку, на диске,
-/// переживает плохую сеть и перезапуск приложения. Куски пишутся в
-/// `<support>/recording/chunks/`, файл удаляется после приёма сервером.
+/// Состояние связи с 4sell — для индикатора.
+enum FsLink { ok, retrying, down }
+
+/// Очередь отправки в 4sell — строго по порядку, на диске, переживает
+/// плохую сеть и перезапуск приложения. Куски пишутся в
+/// `<support>/recording/chunks/`, файл удаляется после приёма.
+///
+/// При повторе уходят те же идентификаторы, metadata и файл — как просит
+/// README 4sell, поэтому повтор не создаёт дублей.
 class RecordingUploadQueue {
   RecordingUploadQueue._();
   static final RecordingUploadQueue instance = RecordingUploadQueue._();
@@ -108,6 +107,18 @@ class RecordingUploadQueue {
   /// Сколько задач ждут отправки — для индикации на кнопке записи.
   final ValueNotifier<int> pendingCount = ValueNotifier(0);
 
+  /// Связь с 4sell: ok — последняя отправка прошла; retrying — повторяем;
+  /// down — несколько неудач подряд.
+  final ValueNotifier<FsLink> link = ValueNotifier(FsLink.ok);
+  final ValueNotifier<String?> lastError = ValueNotifier(null);
+
+  /// Задача принята 4sell (2xx). Сервис записи по open начинает опрос
+  /// результатов, по complete — узнаёт итоговый статус.
+  void Function(RecordingJob job, FsResponse response)? onDelivered;
+
+  /// Задача отклонена окончательно — для журнала/индикации.
+  void Function(RecordingJob job, String error)? onRejected;
+
   Directory? _dir;
 
   Future<Directory> _baseDir() async {
@@ -117,10 +128,12 @@ class RecordingUploadQueue {
     return _dir = d;
   }
 
-  Future<String> chunkPath(String sessionId, int seq) async =>
-      '${(await _baseDir()).path}/chunks/${sessionId}_${seq.toString().padLeft(6, '0')}.wav';
+  Future<String> chunkPath(String chunkId) async => '${(await _baseDir()).path}/chunks/$chunkId.wav';
 
   Future<File> _queueFile() async => File('${(await _baseDir()).path}/queue.json');
+
+  bool hasPendingFor(String consultationId) =>
+      _queue.any((j) => !j.failed && j.consultationId == consultationId);
 
   Future<void> restore() async {
     if (_restored) return;
@@ -129,7 +142,19 @@ class RecordingUploadQueue {
       final f = await _queueFile();
       if (await f.exists()) {
         final list = jsonDecode(await f.readAsString()) as List<dynamic>;
-        final restored = list.map((e) => RecordingJob.fromJson((e as Map).cast<String, dynamic>())).toList();
+        final restored = <RecordingJob>[];
+        for (final e in list) {
+          final m = (e as Map).cast<String, dynamic>();
+          if (m['v'] != RecordingJob.formatVersion) {
+            // Куски старого тестового приёмника (rec_test) 4sell не примет.
+            final p = m['filePath'] as String?;
+            if (p != null) {
+              try { await File(p).delete(); } catch (_) {}
+            }
+            continue;
+          }
+          restored.add(RecordingJob.fromJson(m));
+        }
         // Добавляем ПЕРЕД тем, что успело встать в очередь за время чтения.
         _queue.insertAll(0, restored);
       }
@@ -190,6 +215,55 @@ class RecordingUploadQueue {
     unawaited(_processNext());
   }
 
+  /// Корзина/ревизия задачи — для диагностического журнала.
+  static Map<String, dynamic> _diagCtx(RecordingJob job) {
+    Map<String, dynamic>? m = job.body;
+    if (job.kind == 'chunk' && job.metadata != null) {
+      try {
+        m = (jsonDecode(job.metadata!) as Map).cast<String, dynamic>();
+      } catch (_) {}
+    }
+    return {
+      'basket_id': m?['basket_id'] ?? job.lastBasketId,
+      'context_revision': m?['context_revision'] ?? (job.kind == 'open' ? 1 : job.lastRevision),
+      'attempt': job.attempts,
+    };
+  }
+
+  Future<FsResponse> _send(RecordingJob job) async {
+    final diag = _diagCtx(job);
+    switch (job.kind) {
+      case 'open':
+        return _api.open(token: job.token, body: job.body!, diag: diag);
+      case 'chunk':
+        final path = job.filePath;
+        if (path == null || !await File(path).exists()) {
+          throw RecordingApiException('Файл куска пропал с устройства', permanent: true);
+        }
+        return _api.chunk(
+          token: job.token,
+          consultationId: job.consultationId,
+          metadata: job.metadata!,
+          filePath: path,
+          chunkId: job.id,
+          diag: diag,
+        );
+      case 'event':
+        return _api.event(token: job.token, consultationId: job.consultationId, body: job.body!, diag: diag);
+      case 'complete':
+        return _api.complete(token: job.token, consultationId: job.consultationId, body: job.body!, diag: diag);
+    }
+    throw RecordingApiException('Неизвестный тип задачи ${job.kind}', permanent: true);
+  }
+
+  /// Ответ 4sell: повторять ли. 401 (ключ на прокси), 429, 5xx — временно.
+  static bool _retryable(FsResponse r) => r.status == 401 || r.status == 429 || r.status >= 500 || r.status == 0;
+
+  void _noteFailure(String error) {
+    lastError.value = error;
+    link.value = _consecutiveFailures >= 3 ? FsLink.down : FsLink.retrying;
+  }
+
   Future<void> _processNext() async {
     if (_processing) return;
     final idx = _queue.indexWhere((j) => !j.failed);
@@ -202,60 +276,59 @@ class RecordingUploadQueue {
 
     try {
       job.attempts++;
-      if (job.kind == 'chunk') {
-        final path = job.filePath;
-        if (path == null || !await File(path).exists()) {
-          throw RecordingApiException('Файл куска пропал с устройства', permanent: true);
+      final r = await _send(job);
+      if (r.ok) {
+        if (job.kind == 'chunk' && job.filePath != null) {
+          try { await File(job.filePath!).delete(); } catch (_) {}
         }
-        await _api.sendChunk(
-          token: job.token,
-          sessionId: job.sessionId,
-          seq: job.seq ?? 0,
-          startedAt: job.at,
-          durationMs: job.durationMs ?? 0,
-          filePath: path,
-          fragmentId: job.fragmentId ?? job.id,
-          cartId: job.cartId,
-          stage: job.stage,
-        );
-        try { await File(path).delete(); } catch (_) {}
+        _queue.remove(job);
+        _consecutiveFailures = 0;
+        link.value = FsLink.ok;
+        await _persist();
+        try {
+          onDelivered?.call(job, r);
+        } catch (e) {
+          debugPrint('RecordingUploadQueue.onDelivered: $e');
+        }
+        again = true;
+      } else if (_retryable(r)) {
+        throw RecordingApiException('4sell: $r', status: r.status);
       } else {
-        final res = await _api.sendEvent(
-          token: job.token,
-          sessionId: job.sessionId,
-          eventId: job.id,
-          type: job.type ?? '',
-          at: job.at,
-          data: job.data ?? const {},
-        );
-        final cs = res['chunk_seconds'];
-        if (job.type == 'session_started' && cs is int) {
-          await RecordingConfig.saveServerChunkSeconds(cs);
-        }
+        // 404/409/413/415/422 — 4sell не примет и при повторе. Не блокируем
+        // очередь: помечаем, идём дальше. Файл куска хранится неделю.
+        job.lastError = '4sell: $r';
+        job.failed = true;
+        debugPrint('4sell: ${job.kind} ${job.id} отклонён (${job.lastError})');
+        lastError.value = job.lastError;
+        await _persist();
+        try {
+          onRejected?.call(job, job.lastError!);
+        } catch (_) {}
+        again = true;
       }
-      _queue.remove(job);
-      _consecutiveFailures = 0;
-      await _persist();
-      again = true;
     } on RecordingApiException catch (e) {
       job.lastError = e.toString();
       if (e.permanent) {
-        // Не блокируем очередь: помечаем и идём дальше. Файл куска
-        // остаётся на устройстве до очистки через неделю.
-        debugPrint('Recording: ${job.kind} ${job.id} отклонён ($e)');
+        debugPrint('4sell: ${job.kind} ${job.id} отклонён прокси ($e)');
         job.failed = true;
+        lastError.value = job.lastError;
         await _persist();
+        try {
+          onRejected?.call(job, job.lastError!);
+        } catch (_) {}
         again = true;
       } else {
-        debugPrint('Recording: ${job.kind} ${job.id} не ушёл, повторю ($e)');
+        debugPrint('4sell: ${job.kind} ${job.id} не ушёл, повторю ($e)');
         _consecutiveFailures++;
+        _noteFailure(e.message);
         await _persist();
         _scheduleRetry();
       }
     } catch (e) {
       job.lastError = e.toString();
-      debugPrint('Recording: ${job.kind} ${job.id} ошибка, повторю ($e)');
+      debugPrint('4sell: ${job.kind} ${job.id} ошибка, повторю ($e)');
       _consecutiveFailures++;
+      _noteFailure(e.toString());
       await _persist();
       _scheduleRetry();
     } finally {

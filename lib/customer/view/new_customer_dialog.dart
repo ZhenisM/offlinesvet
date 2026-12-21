@@ -8,6 +8,8 @@ import 'package:offlinesvet/common/call_recording_service.dart';
 import 'package:offlinesvet/customer/lead_form/lead_form_model.dart';
 import 'package:offlinesvet/customer/lead_form/lead_form_section.dart';
 import 'package:offlinesvet/recording/lead_form_recording_bridge.dart';
+import 'package:offlinesvet/recording/foursell_fields.dart';
+import 'package:offlinesvet/recording/assist_overlay.dart';
 
 Future<bool?> showNewCustomerDialog(BuildContext context) {
   return showModalBottomSheet<bool>(
@@ -36,15 +38,16 @@ class _NewCustomerSheetState extends State<NewCustomerSheet> {
   /// Полная анкета (как CRM-форма №81 на сайте).
   final _extra = LeadFormData();
 
-  /// Изменения полей и этап анкеты → в запись разговора (для 4sell).
+  /// Изменения полей и этап анкеты → в консультацию 4sell; автозаполнение
+  /// и принятые предложения 4sell → обратно в анкету.
   late final LeadFormRecordingBridge _recBridge = LeadFormRecordingBridge(
     data: _extra,
-    extraFields: () => {
-      'NAME': _nameController.text,
-      'PHONE': _phoneController.text,
-      'TYPE_ID': _type == CustomerType.designer ? '1' : 'CLIENT',
-      'COMMENTS': _commentController.text,
-    },
+    extra: () => FsExtra(
+      name: _nameController.text,
+      phone: _phoneController.text,
+      setName: (v) => _nameController.text = v,
+      setPhone: (v) => _phoneController.text = v,
+    ),
   );
 
   final _bitrixService  = BitrixService(dio: Dio());
@@ -284,6 +287,9 @@ class _NewCustomerSheetState extends State<NewCustomerSheet> {
             ],
           ),
           const SizedBox(height: 20),
+
+          // Предложения и подсказки 4sell по ходу разговора.
+          const FsAssistPanel(),
 
           // Имя
           _WhiteInput(

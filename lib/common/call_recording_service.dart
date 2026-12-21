@@ -9,35 +9,95 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:offlinesvet/customer/customer_storage.dart';
 import 'package:offlinesvet/customer/models/customer_model.dart';
 import 'package:offlinesvet/foursell/foursell_upload_queue.dart' show newUuidV4;
+import 'package:offlinesvet/recording/consultation_results.dart';
+import 'package:offlinesvet/recording/diag_log.dart';
+import 'package:offlinesvet/recording/foursell_field_specs.dart';
+import 'package:offlinesvet/recording/foursell_fields.dart';
 import 'package:offlinesvet/recording/recording_config.dart';
 import 'package:offlinesvet/recording/recording_upload_queue.dart';
 
-/// Одна непрерывная запись разговора менеджера с покупателем.
+/// Состояние одного поля анкеты в консультации 4sell.
+class FsFieldState {
+  FsFieldState({this.value, this.version = 1, this.source = 'unknown', this.author});
+  Object? value;
+  int version;
+  /// unknown | auto | manual | confirmed
+  String source;
+  String? author;
+
+  bool get isManual => source == 'manual' || source == 'confirmed';
+
+  FsFieldState copy() => FsFieldState(value: value, version: version, source: source, author: author);
+
+  Map<String, dynamic> toApi() => {
+        'value': value,
+        'field_version': version,
+        'source': source,
+        if (author != null) 'author': author,
+      };
+
+  Map<String, dynamic> toJson() => toApi();
+
+  factory FsFieldState.fromJson(Map<String, dynamic> j) => FsFieldState(
+        value: j['value'],
+        version: (j['field_version'] as num?)?.toInt() ?? 1,
+        source: j['source'] as String? ?? 'unknown',
+        author: j['author'] as String?,
+      );
+}
+
+/// Поток кусков одной корзины внутри консультации.
+class _Stream {
+  _Stream(this.basketId, this.streamId);
+  final String basketId;
+  final String streamId;
+  int lastSeq = 0;
+  Map<String, dynamic> toJson() => {'basket_id': basketId, 'stream_id': streamId, 'last_seq': lastSeq};
+}
+
+/// Одна непрерывная запись консультации для 4sell «Свет» v1.
 ///
-/// - Старт: кнопка «Записать разговор» на главном экране, открытие анкеты
-///   лида / некачественного лида или микрофон в нижнем меню.
-/// - Звук идёт потоком PCM, каждые N секунд (10 по умолчанию) готовый
-///   кусок сохраняется в WAV и встаёт в очередь отправки — без пауз между
-///   кусками, т.к. микрофон не перезапускается.
-/// - Создание лида, выбор клиента, корзина, заказ, сделка — НЕ
-///   останавливают запись, а уходят событиями в ту же сессию
-///   (session_id) — так приёмник знает, к чему относится разговор.
-/// - Остановка: заказ оформлен, кнопка в нижнем меню, 30 минут без
-///   касаний экрана, отправка некачественного лида или закрытие анкеты,
-///   которая сама запустила запись, без отправки.
+/// Консультация = запись от старта до остановки. Внутри неё:
+/// - потоки кусков по корзинам (stream_id = s<ревизия>, seq с 1);
+/// - смена корзины / нового клиента — событие basket_changed (новая
+///   ревизия контекста), микрофон при этом не останавливается;
+/// - события по порядку (event_seq с 1): правка поля, этап, состояние записи;
+/// - снимок 83 полей анкеты с версиями: ручная правка повышает версию,
+///   по ней 4sell понимает, что менеджер уже поменял значение.
 ///
-/// session_id генерируется здесь же и записывается в ORIGIN_ID лида
-/// (ORIGINATOR_ID = '4sell'), как и раньше.
+/// Старт: кнопка «Записать разговор», микрофон в нижнем меню, открытие
+/// анкеты лида / некачественного лида. Остановка: заказ, кнопка, 30 минут
+/// без касаний, отправка некачественного лида, закрытие анкеты, которая
+/// сама начала запись. После остановки — complete, и ещё
+/// [RecordingConfig.resultsAfterStop] забираем итоговые результаты.
+///
+/// ID консультации пишется в ORIGIN_ID лида (ORIGINATOR_ID = '4sell').
 class CallRecordingService {
   CallRecordingService._() {
     // Любое касание в любом месте приложения — признак активности.
     GestureBinding.instance.pointerRouter.addGlobalRoute(_onGlobalPointerEvent);
     _inactivityChecker = Timer.periodic(const Duration(seconds: 30), (_) => _checkInactivity());
+    _queue.onDelivered = (job, r) {
+      if (job.kind == 'open') ConsultationResults.instance.watch(job.consultationId, job.token);
+      if (job.kind == 'complete') {
+        ConsultationResults.instance.onCompleted(job.consultationId, r.body);
+        final b = job.body ?? const {};
+        DiagLog.instance.log('consultation_closed', job.consultationId, {
+          'basket_id': job.lastBasketId,
+          'context_revision': job.lastRevision,
+          'status': r.body['status'],
+          'streams': b['streams'],
+          'last_event_seq': b['last_event_seq'],
+          'acknowledged_cursor': ConsultationResults.instance.ackedCursor(job.consultationId),
+          'stream_progress': r.body['stream_progress'],
+        });
+      }
+    };
   }
 
   static final CallRecordingService instance = CallRecordingService._();
 
-  static const _activeKey = 'rec_active_session';
+  static const _activeKey = 'fs_active_consultation';
 
   final _recorder = AudioRecorder();
   final _queue = RecordingUploadQueue.instance;
@@ -45,44 +105,55 @@ class CallRecordingService {
   final ValueNotifier<bool> isRecording = ValueNotifier(false);
   final ValueNotifier<Duration> elapsed = ValueNotifier(Duration.zero);
 
+  /// Меняется при каждом изменении полей консультации (для экрана подсказок).
+  final ValueNotifier<int> fieldsRev = ValueNotifier(0);
+
   DateTime _lastActivityAt = DateTime.now();
   Timer? _inactivityChecker;
   Timer? _ticker;
 
-  // --- текущая сессия
-  String? _sessionId;
+  // --- консультация
+  String? _cid;
   String _token = '';
+  String _employeeId = 'unknown';
   DateTime? _startedAt;
-  int _chunkBytes = 0;
-  int _nextSeq = 0;
-  int _totalBytes = 0;
-  String? _cartId;
-  int _chunkSeconds = RecordingConfig.defaultChunkSeconds;
-  bool _starting = false;
-
-  // --- контекст консультации для 4sell: этап и версии полей анкеты
+  int _revision = 1;
+  String _basketId = '';
+  String _customerId = 'unknown';
+  String? _cartId; // настоящая корзина (null — ещё не выбрана)
+  final List<_Stream> _streams = [];
+  int _eventSeq = 0;
+  final Map<String, Map<String, FsFieldState>> _fieldsByBasket = {};
   String? _stage;
-  final Map<String, int> _fieldVersions = {};
-  final Map<String, Object?> _fieldValues = {};
-  final Map<String, String?> _fieldValueLabels = {};
+  int _chunkSeconds = RecordingConfig.defaultChunkSeconds;
+  int _chunkBytes = 0;
+  bool _starting = false;
   bool _stopping = false;
 
   // --- поток и нарезка
   StreamSubscription<Uint8List>? _sub;
   Completer<void>? _streamDone;
   final BytesBuilder _buf = BytesBuilder(copy: false);
-  /// Время первого записанного сэмпла консультации. Начало каждого куска =
-  /// _audioStartAt + длительность уже нарезанного звука. Так метки идут
-  /// ровно встык (кусок N+1 начинается там, где кончился N) и не «пляшут»
-  /// от того, пачками ли микрофон отдаёт байты.
+  /// Время первого записанного сэмпла. Начало куска = _audioStartAt +
+  /// длительность уже нарезанного звука консультации — метки встык.
   DateTime? _audioStartAt;
+  int _totalBytes = 0;
   Future<void> _writeChain = Future.value();
 
-  /// ID текущей сессии — он же ORIGIN_ID лида. null, если запись не идёт.
-  String? get currentCommunicationId => isRecording.value ? _sessionId : null;
+  /// ID консультации — он же ORIGIN_ID лида. null, если запись не идёт.
+  String? get currentCommunicationId => isRecording.value ? _cid : null;
 
   /// Корзина, к которой сейчас относится запись.
   String? get recordingCartId => isRecording.value ? _cartId : null;
+
+  /// Текущая корзина консультации (настоящая или временная pending-N).
+  String? get currentBasketId => isRecording.value ? _basketId : null;
+  int get contextRevision => _revision;
+  String get employeeId => _employeeId;
+
+  /// Поля анкеты текущей корзины (только чтение).
+  Map<String, FsFieldState> get fieldStates =>
+      Map.unmodifiable(_fieldsByBasket[_basketId] ?? const <String, FsFieldState>{});
 
   Future<bool> hasPermission() => _recorder.hasPermission();
 
@@ -98,14 +169,47 @@ class CallRecordingService {
   }
 
   // ===================================================================
+  // Утилиты
+  // ===================================================================
+
+  static String _iso(DateTime d) {
+    final u = d.toUtc();
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${u.year.toString().padLeft(4, '0')}-${two(u.month)}-${two(u.day)}'
+        'T${two(u.hour)}:${two(u.minute)}:${two(u.second)}.${u.millisecond.toString().padLeft(3, '0')}Z';
+  }
+
+  static Map<String, FsFieldState> _initialFields() =>
+      {for (final f in fsFieldSpecs) f.key: FsFieldState()};
+
+  Map<String, FsFieldState> get _fields => _fieldsByBasket.putIfAbsent(_basketId, _initialFields);
+
+  Map<String, dynamic> _fieldsApi(Map<String, FsFieldState> m) => {for (final e in m.entries) e.key: e.value.toApi()};
+
+  _Stream get _curStream => _streams.last;
+
+  String _pendingBasket() => 'pending-$_revision';
+
+  static String _customerKey(Customer? c) {
+    final k = c?.storageKey;
+    if (k == null || k.endsWith('_null') || !RegExp(r'^[A-Za-z0-9._~-]{1,128}$').hasMatch(k)) return 'unknown';
+    return k;
+  }
+
+  static String _safeId(String? v, String fallback) {
+    if (v == null || v.isEmpty) return fallback;
+    final s = v.replaceAll(RegExp(r'[^A-Za-z0-9._~-]'), '_');
+    return s.length > 128 ? s.substring(0, 128) : s;
+  }
+
+  // ===================================================================
   // Старт / стоп
   // ===================================================================
 
-  /// Запускает новую сессию. Возвращает true, если запись начал именно
-  /// этот вызов (false — уже шла, нет разрешения или ошибка).
+  /// Начинает новую консультацию. true — запись начал именно этот вызов.
   ///
   /// [trigger]: button | lead_form | bad_lead_form | bottom_menu | checkout
-  Future<bool> start({required String trigger, String? cartId}) async {
+  Future<bool> start({required String trigger, String? cartId, String? stage}) async {
     if (isRecording.value || _starting) return false;
     _starting = true;
     try {
@@ -113,16 +217,28 @@ class CallRecordingService {
 
       final prefs = await SharedPreferences.getInstance();
       _token = prefs.getString('auth_token') ?? '';
-      final seconds = await RecordingConfig.chunkSeconds();
-      _chunkSeconds = seconds;
-      _chunkBytes = seconds * RecordingConfig.bytesPerSecond;
-      _sessionId = newUuidV4();
+      _employeeId = _safeId((await CustomerStorage.currentManagerId())?.toString(), 'unknown');
+      _chunkSeconds = await RecordingConfig.chunkSeconds();
+      _chunkBytes = _chunkSeconds * RecordingConfig.bytesPerSecond;
+
+      _cid = newUuidV4();
       _startedAt = DateTime.now();
-      _nextSeq = 0;
-      _totalBytes = 0;
-      _cartId = cartId;
+      _revision = 1;
+      _cartId = (cartId != null && cartId.isNotEmpty) ? cartId : null;
+      final customer = _cartId != null ? await CustomerStorage.loadActive() : null;
+      _basketId = _cartId != null ? _safeId(_cartId, _pendingBasket()) : _pendingBasket();
+      _customerId = _cartId != null ? _customerKey(customer) : 'unknown';
+      _streams
+        ..clear()
+        ..add(_Stream(_basketId, 's$_revision'));
+      _eventSeq = 0;
+      _fieldsByBasket
+        ..clear()
+        ..[_basketId] = _initialFields();
+      _stage = stage ?? (trigger.contains('lead_form') ? stageClientData : null);
       _buf.clear();
       _audioStartAt = null;
+      _totalBytes = 0;
       _lastActivityAt = DateTime.now();
 
       final stream = await _recorder.startStream(const RecordConfig(
@@ -150,9 +266,40 @@ class CallRecordingService {
         final s = _startedAt;
         if (s != null) elapsed.value = DateTime.now().difference(s);
       });
-      await _saveActive();
 
-      await _sendSessionStarted(trigger: trigger);
+      ConsultationResults.instance.begin(_cid!);
+      _enqueue(RecordingJob(
+        id: 'open:$_cid',
+        kind: 'open',
+        consultationId: _cid!,
+        token: _token,
+        at: DateTime.now(),
+        body: {
+          'consultation_id': _cid,
+          'customer_id': _customerId,
+          'basket_id': _basketId,
+          'employee_id': _employeeId,
+          'direction': 'light',
+          'questionnaire_version': fsQuestionnaireVersion,
+          'stage': _apiStage(_stage) ?? 'start',
+          'recording_state': 'recording',
+          'fields': _fieldsApi(_fields),
+        },
+      ));
+      await _saveActive();
+      DiagLog.instance.log('consultation_open', _cid, {
+        'basket_id': _basketId,
+        'context_revision': _revision,
+        'app_version': DiagLog.appVersion,
+        'os': DiagLog.osInfo,
+        'direction': 'light',
+        'questionnaire_version': fsQuestionnaireVersion,
+        'stage': _apiStage(_stage) ?? 'start',
+        'recording_state': 'recording',
+        'trigger': trigger,
+        'stream_id': _curStream.streamId,
+      });
+      debugPrint('4sell: консультация $_cid открыта ($trigger), корзина $_basketId');
       return true;
     } catch (e) {
       debugPrint('CallRecordingService.start: $e');
@@ -164,59 +311,32 @@ class CallRecordingService {
     }
   }
 
-  Future<void> _sendSessionStarted({required String trigger, String? previousSessionId}) async {
-    final customer = await CustomerStorage.loadActive();
-    await _event('session_started', {
-      'trigger': trigger,
-      'site': 'svet',
-      'platform': Platform.operatingSystem,
-      'manager': {
-        'id': (await CustomerStorage.currentManagerId())?.toString(),
-        'name': await CustomerStorage.currentManagerName(),
-        'email': await CustomerStorage.currentManagerEmail(),
-      },
-      'audio': {
-        'format': 'wav',
-        'encoding': 'pcm_s16le',
-        'sample_rate': RecordingConfig.sampleRate,
-        'channels': RecordingConfig.numChannels,
-        'chunk_seconds': _chunkSeconds,
-      },
-      if (previousSessionId != null) 'previous_session_id': previousSessionId,
-      if (_cartId != null) 'cart_id': _cartId,
-      // Клиент, выбранный на момент старта (с кнопки внизу — обычно
-      // уже есть; из анкеты — ещё нет, придёт событием lead_created).
-      if (_cartId != null && customer != null) 'client': _clientJson(customer),
-    });
-  }
-
   /// Автостарт при открытии анкеты. true — запись начала анкета (тогда при
   /// закрытии без отправки анкета сама её остановит).
   ///
   /// Анкета — это всегда НОВЫЙ покупатель. Если запись уже идёт и привязана
-  /// к корзине прежнего клиента, консультация с ней закрывается
-  /// (reason=new_client) и сразу, без паузы в звуке, начинается новая — без
-  /// корзины. Тогда анкета, лид и новая корзина попадают в одну консультацию.
+  /// к корзине прежнего клиента — basket_changed на временную корзину с
+  /// чистой анкетой, микрофон не останавливается.
   Future<bool> startForLeadForm({bool badLead = false}) async {
     final trigger = badLead ? 'bad_lead_form' : 'lead_form';
     if (isRecording.value) {
       if (_cartId != null && !_stopping) {
-        await _rotateSession(null, trigger: trigger, endReason: 'new_client');
+        await _switchBasket(null, carryFields: false, carryStage: false);
       }
       return false;
     }
     return start(trigger: trigger);
   }
 
-  /// Останавливает запись: дописывает хвост последним куском и отправляет
-  /// session_ended. Возвращает ID завершённой сессии.
+  /// Останавливает запись: последний кусок, состояние «stopped», complete.
+  /// Возвращает ID завершённой консультации.
   ///
   /// [reason]: manual | order | order_queued | timeout | bad_lead |
   /// lead_form_closed | error
   Future<String?> stop({String reason = 'manual'}) async {
     if (!isRecording.value || _stopping) return null;
     _stopping = true;
-    final sessionId = _sessionId;
+    final cid = _cid;
     try {
       _ticker?.cancel();
       try {
@@ -233,25 +353,48 @@ class CallRecordingService {
 
       final tail = _buf.takeBytes();
       final minTail = RecordingConfig.bytesPerSecond * RecordingConfig.minTail.inMilliseconds ~/ 1000;
-      if (tail.length >= minTail || (_nextSeq == 0 && tail.isNotEmpty)) {
+      if (tail.length >= minTail || (_totalBytes == 0 && tail.isNotEmpty)) {
         _emitChunk(tail.length.isOdd ? tail.sublist(0, tail.length - 1) : tail);
       }
-      await _writeChain;
 
-      final durationMs = _totalBytes * 1000 ~/ RecordingConfig.bytesPerSecond;
-      await _event('session_ended', {
-        'reason': reason,
-        'last_seq': _nextSeq - 1,
-        'chunks': _nextSeq,
-        'duration_ms': durationMs,
-        if (_cartId != null) 'cart_id': _cartId,
-        if (_stage != null) 'stage': _stage,
-      });
-      return sessionId;
+      _event('recording_state_changed', {'recording_state': 'stopped'},
+          diag: {'prev_recording_state': 'recording', 'new_recording_state': 'stopped', 'reason': reason});
+      _enqueueComplete();
+      await _writeChain;
+      debugPrint('4sell: консультация $cid завершена ($reason)');
+      if (cid != null) ConsultationResults.instance.stopWatching(cid);
+      return cid;
     } finally {
       await _resetState();
       _stopping = false;
     }
+  }
+
+  void _enqueueComplete() {
+    final cid = _cid;
+    if (cid == null) return;
+    final versions = <String, Map<String, int>>{
+      for (final e in _fieldsByBasket.entries)
+        e.key: {for (final f in e.value.entries) f.key: f.value.version},
+    };
+    final body = <String, dynamic>{
+      'streams': _streams.map((s) => s.toJson()).toList(),
+      'last_event_seq': _eventSeq,
+      if (versions.length <= 1)
+        'final_field_versions': versions.isEmpty ? <String, int>{} : versions.values.first
+      else
+        'final_field_versions_by_basket': versions,
+    };
+    _enqueue(RecordingJob(
+      id: 'complete:$cid',
+      kind: 'complete',
+      consultationId: cid,
+      token: _token,
+      at: DateTime.now(),
+      body: body,
+      lastBasketId: _basketId,
+      lastRevision: _revision,
+    ));
   }
 
   Future<void> _resetState() async {
@@ -259,17 +402,19 @@ class CallRecordingService {
     await _sub?.cancel();
     _sub = null;
     _buf.clear();
-    _sessionId = null;
+    _cid = null;
     _startedAt = null;
     _cartId = null;
-    _nextSeq = 0;
+    _basketId = '';
+    _customerId = 'unknown';
+    _streams.clear();
+    _eventSeq = 0;
+    _fieldsByBasket.clear();
     _totalBytes = 0;
     _audioStartAt = null;
     _stage = null;
-    _fieldVersions.clear();
-    _fieldValues.clear();
-    _fieldValueLabels.clear();
     isRecording.value = false;
+    fieldsRev.value++;
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_activeKey);
   }
@@ -279,7 +424,7 @@ class CallRecordingService {
   // ===================================================================
 
   void _onPcm(Uint8List data) {
-    if (data.isEmpty || _sessionId == null) return;
+    if (data.isEmpty || _cid == null) return;
     if (_audioStartAt == null) {
       // Первый звук консультации: сейчас минус длительность пришедших байт.
       final ms = data.length * 1000 ~/ RecordingConfig.bytesPerSecond;
@@ -296,46 +441,62 @@ class CallRecordingService {
     }
   }
 
+  /// Кусок уходит в ТЕКУЩИЙ поток (корзину). Синхронно назначаем seq и
+  /// метаданные, файл пишется в цепочке — порядок сохраняется.
   void _emitChunk(Uint8List pcm) {
-    final sessionId = _sessionId;
-    if (sessionId == null || pcm.isEmpty) return;
-    final seq = _nextSeq++;
+    final cid = _cid;
+    if (cid == null || pcm.isEmpty || _streams.isEmpty) return;
+    final stream = _curStream;
+    final seq = ++stream.lastSeq;
     final base = _audioStartAt ?? DateTime.now();
-    final startedAt = base.add(Duration(
-        milliseconds: _totalBytes * 1000 ~/ RecordingConfig.bytesPerSecond));
+    final startedAt = base.add(Duration(milliseconds: _totalBytes * 1000 ~/ RecordingConfig.bytesPerSecond));
     _totalBytes += pcm.length;
     final durationMs = pcm.length * 1000 ~/ RecordingConfig.bytesPerSecond;
+    final endedAt = startedAt.add(Duration(milliseconds: durationMs < 1 ? 1 : durationMs));
+    final chunkId = '$cid-${stream.streamId}-$seq';
+    final metadata = jsonEncode({
+      'consultation_id': cid,
+      'customer_id': _customerId,
+      'basket_id': stream.basketId,
+      'chunk_id': chunkId,
+      'stream_id': stream.streamId,
+      'seq': seq,
+      'context_revision': _revision,
+      'started_at': _iso(startedAt),
+      'ended_at': _iso(endedAt),
+    });
     final token = _token;
-    final cartId = _cartId;
-    final stage = _stage;
-    final fragmentId = newUuidV4();
     final bytes = Uint8List.fromList(pcm); // своя копия — буфер переиспользуется
+    DiagLog.instance.log('chunk_ready', cid, {
+      'basket_id': stream.basketId,
+      'context_revision': _revision,
+      'stream_id': stream.streamId,
+      'seq': seq,
+      'chunk_id': chunkId,
+      'started_at': _iso(startedAt),
+      'ended_at': _iso(endedAt),
+      'bytes': bytes.length + 44,
+    });
 
-    // Запись файлов строго по очереди, чтобы seq уходили по порядку.
     _writeChain = _writeChain.then((_) async {
       try {
-        final path = await _queue.chunkPath(sessionId, seq);
-        final f = File(path);
-        final sink = f.openWrite();
+        final path = await _queue.chunkPath(chunkId);
+        final sink = File(path).openWrite();
         sink.add(_wavHeader(bytes.length));
         sink.add(bytes);
         await sink.close();
         await _queue.add(RecordingJob(
-          id: '$sessionId:$seq',
+          id: chunkId,
           kind: 'chunk',
-          sessionId: sessionId,
+          consultationId: cid,
           token: token,
           at: startedAt,
-          seq: seq,
-          durationMs: durationMs,
+          metadata: metadata,
           filePath: path,
-          fragmentId: fragmentId,
-          cartId: cartId,
-          stage: stage,
         ));
         await _saveActive();
       } catch (e) {
-        debugPrint('CallRecordingService: не удалось сохранить кусок $seq ($e)');
+        debugPrint('CallRecordingService: не удалось сохранить кусок $chunkId ($e)');
       }
     });
   }
@@ -367,139 +528,113 @@ class CallRecordingService {
   }
 
   // ===================================================================
-  // События — к чему относится разговор
+  // События (строго по event_seq)
   // ===================================================================
 
-  Future<void> _event(String type, Map<String, dynamic> data, {String? sessionId, String? token}) async {
-    final sid = sessionId ?? _sessionId;
-    if (sid == null) return;
-    var tok = token ?? (sid == _sessionId ? _token : '');
-    if (tok.isEmpty) {
-      tok = (await SharedPreferences.getInstance()).getString('auth_token') ?? '';
+  void _enqueue(RecordingJob job) {
+    _writeChain = _writeChain.then((_) => _queue.add(job)).catchError((Object e) {
+      debugPrint('CallRecordingService: не удалось поставить ${job.kind} в очередь ($e)');
+    });
+  }
+
+  /// Событие консультации. event_seq назначается синхронно — в порядке
+  /// вызовов; в очередь встаёт после уже нарезанных кусков.
+  void _event(String type, Map<String, dynamic> fields, {Map<String, dynamic>? diag}) {
+    final cid = _cid;
+    if (cid == null) return;
+    final seq = ++_eventSeq;
+    final body = <String, dynamic>{
+      'event_id': '$cid-e$seq',
+      'event_seq': seq,
+      'context_revision': _revision,
+      'basket_id': _basketId,
+      'type': type,
+      ...fields,
+    };
+    if (type != 'field_updated') {
+      DiagLog.instance.log('context_changed', cid, {
+        'basket_id': _basketId,
+        'context_revision': _revision,
+        'api_event': type,
+        'event_id': body['event_id'],
+        'event_seq': seq,
+        ...?diag,
+      });
     }
-    final at = DateTime.now();
-    // Событие встаёт в очередь после уже нарезанных кусков.
-    await _writeChain;
-    await _queue.add(RecordingJob(
-      id: newUuidV4(),
+    _enqueue(RecordingJob(
+      id: body['event_id'] as String,
       kind: 'event',
-      sessionId: sid,
-      token: tok,
-      at: at,
-      type: type,
-      data: data,
+      consultationId: cid,
+      token: _token,
+      at: DateTime.now(),
+      body: body,
     ));
+    unawaited(_saveActive());
   }
 
-  Map<String, dynamic> _clientJson(Customer c) => {
-        'is_company': c.isCompany,
-        if (c.contactId != null) 'contact_id': c.contactId,
-        if (c.companyId != null) 'company_id': c.companyId,
-        if (c.leadId != null) 'lead_id': c.leadId,
-        if (c.potentialDealId != null) 'potential_deal_id': c.potentialDealId,
-        if (c.potentialDealTitle != null) 'potential_deal_title': c.potentialDealTitle,
-      };
-
-  /// Лид создан. [sessionId] — для лидов из фоновой очереди, когда
-  /// запись к этому моменту уже могла закончиться.
-  Future<void> onLeadCreated({
-    required String leadId,
-    String? contactId,
-    String kind = 'lead',
-    String? sessionId,
-  }) =>
-      _event('lead_created', {
-        'lead_id': leadId,
-        if (contactId != null) 'contact_id': contactId,
-        'kind': kind,
-      }, sessionId: sessionId);
-
-  /// В анкете выбран уже существующий клиент вместо создания нового.
-  Future<void> onClientSelected(Customer customer) async {
-    if (!isRecording.value) return;
-    await _event('client_selected', _clientJson(customer));
-  }
+  // ===================================================================
+  // Корзины
+  // ===================================================================
 
   /// Вызывать после смены активной корзины (и после setActive клиента).
   ///
-  /// - Первая корзина за сессию — привязка (basket_active).
-  /// - Другая корзина посреди записи — другой покупатель: по требованию
-  ///   4sell один кусок не должен смешивать двух покупателей. Текущий кусок
-  ///   обрезается и уходит в прежнюю консультацию, она закрывается
-  ///   (reason=cart_switched), и тут же, без паузы в записи, начинается
-  ///   новая консультация для новой корзины.
+  /// - Запись шла без корзины (кнопка до выбора клиента, анкета до создания
+  ///   лида) — это тот же покупатель: basket_changed на настоящую корзину,
+  ///   анкета переносится.
+  /// - Другая корзина посреди записи — другой покупатель: basket_changed с
+  ///   чистой анкетой. Текущий кусок обрезается и уходит в прежний поток,
+  ///   чтобы один кусок не смешивал двух покупателей.
   Future<void> onActiveCartChanged(String newCartId) async {
-    if (!isRecording.value || newCartId == _cartId || _stopping) return;
-    if (_cartId == null) {
-      _cartId = newCartId;
-      await _saveActive();
-      final customer = await CustomerStorage.loadActive();
-      await _event('basket_active', {
-        'cart_id': newCartId,
-        if (customer != null) 'client': _clientJson(customer),
-      });
-      return;
-    }
-    await _rotateSession(newCartId);
+    if (!isRecording.value || newCartId.isEmpty || newCartId == _cartId || _stopping) return;
+    final bind = _cartId == null;
+    await _switchBasket(newCartId, carryFields: bind, carryStage: true);
   }
 
-  Future<void> _rotateSession(
-    String? newCartId, {
-    String trigger = 'cart_switch',
-    String endReason = 'cart_switched',
-  }) async {
-    final oldId = _sessionId;
-    if (oldId == null) return;
-    final oldCart = _cartId;
-    final oldStage = _stage;
+  Future<void> _switchBasket(String? newCartId, {required bool carryFields, required bool carryStage}) async {
+    if (_cid == null) return;
+    final customer = newCartId != null ? await CustomerStorage.loadActive() : null;
+    if (_cid == null || !isRecording.value) return;
 
-    // Синхронно (без await) — чтобы ни один байт из микрофона не попал
-    // между обрезкой куска и сменой ID: дальше _onPcm пишет в новую сессию.
+    // Синхронно: хвост — в прежний поток, дальше _onPcm пишет в новый.
     final tail = _buf.takeBytes();
     if (tail.isNotEmpty) {
       _emitChunk(tail.length.isOdd ? tail.sublist(0, tail.length - 1) : tail);
     }
-    final lastSeq = _nextSeq - 1;
-    final chunks = _nextSeq;
-    final durationMs = _totalBytes * 1000 ~/ RecordingConfig.bytesPerSecond;
-    // Новая консультация продолжает ту же звуковую дорожку без паузы.
-    if (_audioStartAt != null) {
-      _audioStartAt = _audioStartAt!.add(Duration(milliseconds: durationMs));
-    }
+    final oldFields = _fields;
+    final oldStage = _stage;
 
-    _sessionId = newUuidV4();
-    _startedAt = DateTime.now();
-    _nextSeq = 0;
-    _totalBytes = 0;
+    _revision++;
     _cartId = newCartId;
-    // Смена корзины — экран тот же, этап переносим в новую консультацию,
-    // чтобы её первые куски не уходили без этапа. Новый клиент (анкета) —
-    // этап задаст сама анкета.
-    final carriedStage = newCartId != null ? oldStage : null;
-    _stage = carriedStage;
-    _fieldVersions.clear();
-    _fieldValues.clear();
-    _fieldValueLabels.clear();
-    elapsed.value = Duration.zero;
+    _basketId = newCartId != null ? _safeId(newCartId, _pendingBasket()) : _pendingBasket();
+    _customerId = newCartId != null ? _customerKey(customer) : 'unknown';
+    // Даже возврат к прежней корзине — новый поток (новая ревизия контекста).
+    _streams.add(_Stream(_basketId, 's$_revision'));
+    _fieldsByBasket[_basketId] = carryFields
+        ? {for (final e in oldFields.entries) e.key: e.value.copy()}
+        : _initialFields();
+    _stage = carryStage ? oldStage : null;
 
-    await _event('session_ended', {
-      'reason': endReason,
-      'last_seq': lastSeq,
-      'chunks': chunks,
-      'duration_ms': durationMs,
-      if (oldCart != null) 'cart_id': oldCart,
-      if (oldStage != null) 'stage': oldStage,
-      'next_session_id': _sessionId,
-    }, sessionId: oldId);
-    await _saveActive();
-    await _sendSessionStarted(trigger: trigger, previousSessionId: oldId);
-    if (carriedStage != null) {
-      await _event('stage_changed', {'stage': carriedStage, 'reason': 'cart_switch'});
+    _event('basket_changed', {
+      'customer_id': _customerId,
+      'fields': _fieldsApi(_fields),
+    }, diag: {
+      'prev_basket_id': _streams.length > 1 ? _streams[_streams.length - 2].basketId : null,
+      'new_basket_id': _basketId,
+      'new_context_revision': _revision,
+      'new_stream_id': _curStream.streamId,
+      'fields_carried': carryFields,
+    });
+    if (_stage != null) {
+      _event('stage_changed', {'stage': _apiStage(_stage)}, diag: {'prev_stage': null, 'new_stage': _apiStage(_stage)});
     }
+    fieldsRev.value++;
+    ConsultationResults.instance.onContextChanged();
+    await _saveActive();
+    debugPrint('4sell: basket_changed → $_basketId (rev $_revision, ${carryFields ? 'та же анкета' : 'новый клиент'})');
   }
 
   // ===================================================================
-  // Этап консультации и действия менеджера (контекст для 4sell)
+  // Этап консультации
   // ===================================================================
 
   static const stageClientData = 'client_data'; // 1. Данные клиента
@@ -510,39 +645,43 @@ class CallRecordingService {
 
   String? get currentStage => isRecording.value ? _stage : null;
 
-  /// Этап консультации изменён (событие stage_changed).
   Future<void> setStage(String stage, {String? reason}) async {
     if (!isRecording.value) return;
-    // Запись начата кнопкой без корзины, а менеджер уже работает с корзиной
-    // (открыл её или оформление) — привязываем текущую. Тогда последующая
-    // смена корзины корректно разделит консультацию, а не просто привяжет.
+    // Запись начата без корзины, а менеджер уже в корзине / оформлении —
+    // привязываем текущую корзину.
     if (_cartId == null && (stage == stageCart || stage == stageCheckout)) {
       final active = await CustomerStorage.getActiveCartId();
       if (active != null && active.isNotEmpty) await onActiveCartChanged(active);
     }
-    if (_stage == stage) return;
-    final prev = _stage;
+    if (_stage == stage || !isRecording.value) return;
+    final prevApi = _apiStage(_stage);
     _stage = stage;
-    await _event('stage_changed', {
-      'stage': stage,
-      if (prev != null) 'previous_stage': prev,
-      if (reason != null) 'reason': reason,
-    });
+    final api = _apiStage(stage);
+    // client_data и needs у 4sell — один этап «questionnaire»: повторно не шлём.
+    if (api == prevApi) return;
+    _event('stage_changed', {'stage': api}, diag: {'prev_stage': prevApi, 'new_stage': api, 'app_stage': stage});
   }
 
-  /// Открыт раздел каталога — по нему 4sell решает, каких полей не хватает
-  /// для подбора (подсказки 3.1–3.5).
+  /// Этап для API 4sell. По их просьбе (диагностика v1.0, 17.12.2026) на
+  /// экране анкеты передаём «questionnaire»; выключить:
+  /// --dart-define=FS_STAGE_QUESTIONNAIRE=false.
+  static const _questionnaireStage = bool.fromEnvironment('FS_STAGE_QUESTIONNAIRE', defaultValue: true);
+
+  static String? _apiStage(String? s) {
+    if (s == null) return null;
+    if (_questionnaireStage && (s == stageClientData || s == stageNeeds)) return 'questionnaire';
+    return s;
+  }
+
+  /// Открыт раздел каталога. Отдельного события в контракте 4sell нет —
+  /// передаём этап «catalog».
   Future<void> onCatalogSectionOpened({required String sectionId, required String sectionName}) async {
     if (!isRecording.value) return;
     await setStage(stageCatalog, reason: 'section_opened');
-    await _event('catalog_section_opened', {
-      'section_id': sectionId,
-      'section_name': sectionName,
-      if (_cartId != null) 'cart_id': _cartId,
-    });
   }
 
-  /// Товар добавлен в корзину.
+  /// Товар добавлен в корзину. Отдельного события в контракте 4sell нет;
+  /// если запись ещё без корзины — привязываем эту.
   Future<void> onProductAdded({
     required String cartId,
     required String productId,
@@ -551,91 +690,158 @@ class CallRecordingService {
   }) async {
     if (!isRecording.value) return;
     if (_cartId == null) await onActiveCartChanged(cartId);
-    await _event('product_added', {
-      'cart_id': cartId,
-      'product_id': productId,
-      'product_name': productName,
-      'quantity': quantity,
-    });
   }
 
-  /// Поле анкеты изменено. [source]: manager (ввёл/исправил вручную) |
-  /// manager_confirmed (подтвердил предложенное) | auto (автозаполнение).
-  /// Версия поля растёт на каждое изменение в пределах консультации —
-  /// по ней 4sell понимает, что значение уже правил менеджер.
-  Future<void> onFieldChanged({
-    required String field,
-    required Object? value,
-    String? label,
-    String? valueLabel,
-    String source = 'manager',
-  }) async {
-    if (!isRecording.value) return;
-    final prev = _fieldValues[field];
-    final prevLabel = _fieldValueLabels[field];
-    final version = (_fieldVersions[field] ?? 0) + 1;
-    _fieldVersions[field] = version;
-    _fieldValues[field] = value;
-    _fieldValueLabels[field] = valueLabel;
-    await _event('field_changed', {
-      'field': field,
-      if (label != null) 'label': label,
+  // ===================================================================
+  // Поля анкеты
+  // ===================================================================
+
+  /// Менеджер изменил поле анкеты (вручную). Версия +1, source=manual.
+  void onFormFieldChanged(String key, Object? value) {
+    if (!isRecording.value || _cid == null) return;
+    if (!fsValueValid(key, value)) return;
+    final st = _fields[key];
+    if (st == null) return;
+    if (fsCanon(st.value) == fsCanon(value)) return;
+    st
+      ..value = value
+      ..version = st.version + 1
+      ..source = 'manual'
+      ..author = _employeeId;
+    _event('field_updated', {
+      'field': key,
+      'field_version': st.version,
+      'source': 'manual',
+      'author': _employeeId,
       'value': value,
-      if (valueLabel != null) 'value_label': valueLabel,
-      'previous_value': prev,
-      if (prevLabel != null) 'previous_value_label': prevLabel,
-      'source': source,
-      'version': version,
-      'author': {
-        'id': (await CustomerStorage.currentManagerId())?.toString(),
-        'name': await CustomerStorage.currentManagerName(),
-      },
+    });
+    _logField(key, st, value == null ? 'cleared' : 'manual_edit');
+    fieldsRev.value++;
+  }
+
+  void _logField(String key, FsFieldState st, String action, {String? proposalId}) {
+    DiagLog.instance.log('field_changed', _cid, {
+      'basket_id': _basketId,
+      'context_revision': _revision,
+      'field': key,
+      'field_version': st.version,
+      'source': st.source,
+      'action': action,
+      'proposal_id': proposalId,
+      'event_seq': (action == 'manual_edit' || action == 'cleared' || action == 'confirmed') ? _eventSeq : null,
     });
   }
 
-  /// Заказ из корзины [cartId] создан на сервере. Если запись относится к
-  /// этой корзине (или ещё ни к какой) — событие + остановка.
-  /// Возвращает ID сессии, к которой привязан заказ (для deal_found).
+  /// Менеджер отклонил предложение 4sell — только в журнал.
+  void logRejected(String key, String proposalId) {
+    final st = _fields[key];
+    if (st == null) return;
+    _logField(key, st, 'rejected', proposalId: proposalId);
+  }
+
+  /// Автозаполнение 4sell (auto_candidate). Событие не отправляем — значение
+  /// предложил сам 4sell; версия = base_field_version + 1.
+  bool applyAutoValue(String key, Object? value, int baseVersion, {String? proposalId}) {
+    final st = _fields[key];
+    if (st == null || st.version != baseVersion || st.isManual) return false;
+    st
+      ..value = value
+      ..version = baseVersion + 1
+      ..source = 'auto'
+      ..author = null;
+    _logField(key, st, 'autofill', proposalId: proposalId);
+    fieldsRev.value++;
+    unawaited(_saveActive());
+    return true;
+  }
+
+  /// Менеджер принял предложение 4sell: версия +1, source=confirmed.
+  void confirmValue(String key, Object? value, {String? proposalId}) {
+    if (!isRecording.value || _cid == null) return;
+    if (!fsValueValid(key, value)) return;
+    final st = _fields[key];
+    if (st == null) return;
+    st
+      ..value = value
+      ..version = st.version + 1
+      ..source = 'confirmed'
+      ..author = _employeeId;
+    _event('field_updated', {
+      'field': key,
+      'field_version': st.version,
+      'source': 'confirmed',
+      'author': _employeeId,
+      'value': value,
+    });
+    _logField(key, st, 'confirmed', proposalId: proposalId);
+    fieldsRev.value++;
+  }
+
+  // ===================================================================
+  // Лид, клиент, заказ — в контракте 4sell v1 отдельных событий нет
+  // ===================================================================
+
+  /// Лид создан. Связь с 4sell — через ORIGIN_ID лида = ID консультации.
+  Future<void> onLeadCreated({
+    required String leadId,
+    String? contactId,
+    String kind = 'lead',
+    String? sessionId,
+  }) async {
+    debugPrint('4sell: лид $leadId ($kind) создан в консультации ${sessionId ?? _cid}');
+  }
+
+  /// В анкете выбран существующий клиент. Корзина придёт через
+  /// onActiveCartChanged — там и basket_changed.
+  Future<void> onClientSelected(Customer customer) async {}
+
+  /// Заказ из корзины [cartId] создан. Если запись относится к этой
+  /// корзине (или ещё ни к какой) — остановка. Возвращает ID консультации.
   Future<String?> onOrderCreated({required String cartId, required String orderId}) async {
     if (!isRecording.value) return null;
     if (_cartId != null && _cartId != cartId) return null;
-    _cartId ??= cartId;
-    await _event('order_created', {'order_id': orderId, 'cart_id': cartId});
+    if (_cartId == null) await onActiveCartChanged(cartId);
     return stop(reason: 'order');
   }
 
-  /// Нет интернета — заказ лёг в офлайн-очередь, номера ещё нет.
+  /// Нет интернета — заказ лёг в офлайн-очередь.
   Future<void> onOrderQueued({required String cartId}) async {
     if (!isRecording.value) return;
     if (_cartId != null && _cartId != cartId) return;
-    _cartId ??= cartId;
-    await _event('order_queued', {'cart_id': cartId});
+    if (_cartId == null) await onActiveCartChanged(cartId);
     await stop(reason: 'order_queued');
   }
 
-  /// Сделка в Битрикс24 найдена по номеру заказа (создаётся с задержкой).
-  Future<void> onDealFound({required String sessionId, required String orderId, required String dealId}) =>
-      _event('deal_found', {'order_id': orderId, 'deal_id': dealId}, sessionId: sessionId);
+  /// Сделка в Битрикс24 найдена по номеру заказа.
+  Future<void> onDealFound({required String sessionId, required String orderId, required String dealId}) async {
+    debugPrint('4sell: сделка $dealId по заказу $orderId (консультация $sessionId)');
+  }
 
   // ===================================================================
   // Восстановление после убитого приложения
   // ===================================================================
 
   Future<void> _saveActive() async {
-    final sid = _sessionId;
-    if (sid == null) return;
+    final cid = _cid;
+    if (cid == null) return;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_activeKey, jsonEncode({
-      'id': sid,
+      'cid': cid,
       'token': _token,
-      'nextSeq': _nextSeq,
-      'totalBytes': _totalBytes,
-      'cartId': _cartId,
+      'revision': _revision,
+      'basketId': _basketId,
+      'streams': _streams.map((s) => s.toJson()).toList(),
+      'eventSeq': _eventSeq,
+      'versions': {
+        for (final e in _fieldsByBasket.entries)
+          e.key: {for (final f in e.value.entries) f.key: f.value.version},
+      },
     }));
   }
 
   /// Вызывать при старте приложения ПОСЛЕ RecordingUploadQueue.restore():
-  /// если прошлую запись оборвало закрытие приложения — закрываем сессию.
+  /// если прошлую запись оборвало закрытие приложения — закрываем
+  /// консультацию (состояние «stopped» + complete).
   Future<void> recoverInterruptedSession() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_activeKey);
@@ -643,14 +849,44 @@ class CallRecordingService {
     await prefs.remove(_activeKey);
     try {
       final j = jsonDecode(raw) as Map<String, dynamic>;
-      final next = j['nextSeq'] as int? ?? 0;
-      await _event('session_ended', {
-        'reason': 'app_restarted',
-        'last_seq': next - 1,
-        'chunks': next,
-        'duration_ms': (j['totalBytes'] as int? ?? 0) * 1000 ~/ RecordingConfig.bytesPerSecond,
-        if (j['cartId'] != null) 'cart_id': j['cartId'],
-      }, sessionId: j['id'] as String, token: j['token'] as String?);
+      final cid = j['cid'] as String;
+      final token = j['token'] as String? ?? '';
+      final seq = (j['eventSeq'] as num? ?? 0).toInt() + 1;
+      final basketId = j['basketId'] as String? ?? 'unknown';
+      await _queue.add(RecordingJob(
+        id: '$cid-e$seq',
+        kind: 'event',
+        consultationId: cid,
+        token: token,
+        at: DateTime.now(),
+        body: {
+          'event_id': '$cid-e$seq',
+          'event_seq': seq,
+          'context_revision': (j['revision'] as num? ?? 1).toInt(),
+          'basket_id': basketId,
+          'type': 'recording_state_changed',
+          'recording_state': 'stopped',
+        },
+      ));
+      final versions = (j['versions'] as Map? ?? {}).map(
+        (k, v) => MapEntry(k.toString(), (v as Map).map((a, b) => MapEntry(a.toString(), (b as num).toInt()))),
+      );
+      await _queue.add(RecordingJob(
+        id: 'complete:$cid',
+        kind: 'complete',
+        consultationId: cid,
+        token: token,
+        at: DateTime.now(),
+        body: {
+          'streams': j['streams'] ?? [],
+          'last_event_seq': seq,
+          if (versions.length <= 1)
+            'final_field_versions': versions.isEmpty ? <String, int>{} : versions.values.first
+          else
+            'final_field_versions_by_basket': versions,
+        },
+      ));
+      debugPrint('4sell: консультация $cid закрыта после перезапуска приложения');
     } catch (e) {
       debugPrint('CallRecordingService.recover: $e');
     }
