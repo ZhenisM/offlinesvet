@@ -37,6 +37,13 @@ class RecordingConfig {
   /// (4sell просит 1–2 с для совместного теста).
   static const Duration resultsPollInterval = Duration(seconds: 2);
 
+  /// API 4sell 1.1: режим подтверждений (proposal_workflow=true при
+  /// открытии консультации). Предложения 4sell не подставляются сами —
+  /// менеджер принимает или отклоняет их, решение уходит событием
+  /// proposal_decided. Прежний режим v1:
+  /// --dart-define=FS_PROPOSAL_WORKFLOW=false
+  static const bool proposalWorkflow = bool.fromEnvironment('FS_PROPOSAL_WORKFLOW', defaultValue: true);
+
   /// Сколько ещё опрашивать результаты после остановки записи.
   static const Duration resultsAfterStop = Duration(minutes: 10);
 

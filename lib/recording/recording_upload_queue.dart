@@ -82,7 +82,7 @@ class RecordingJob {
 /// Состояние связи с 4sell — для индикатора.
 enum FsLink { ok, retrying, down }
 
-/// Очередь отправки в 4sell — строго по порядку, на диске, переживает
+/// Очередь отправки в 4sell — по порядку, на диске, переживает
 /// плохую сеть и перезапуск приложения. Куски пишутся в
 /// `<support>/recording/chunks/`, файл удаляется после приёма.
 ///
@@ -93,15 +93,21 @@ class RecordingUploadQueue {
   static final RecordingUploadQueue instance = RecordingUploadQueue._();
 
   static const _baseRetry = Duration(seconds: 5);
-  static const _maxRetry = Duration(minutes: 5);
+  /// Потолок паузы между повторами. Было 5 минут: после возврата сети
+  /// хвост записи мог ждать до 5 минут (Р4, 25.12) — теперь не больше 30 с.
+  static const _maxRetry = Duration(seconds: 30);
   static const _keepFailed = Duration(days: 7);
 
   final _api = RecordingApi();
   final List<RecordingJob> _queue = [];
   bool _restored = false;
-  bool _processing = false;
-  Timer? _retryTimer;
-  int _consecutiveFailures = 0;
+  /// Две полосы отправки, чтобы правка анкеты не ждала загрузки звука:
+  /// - control: open, события, complete — строго по порядку постановки;
+  /// - audio: куски звука — строго по порядку постановки.
+  /// Зависимости между полосами — в [_ready].
+  final _control = _Lane('control');
+  final _audio = _Lane('audio');
+  List<_Lane> get _lanes => [_control, _audio];
   Future<void> _saveChain = Future.value();
 
   /// Сколько задач ждут отправки — для индикации на кнопке записи.
@@ -201,17 +207,25 @@ class RecordingUploadQueue {
     unawaited(_processNext());
   }
 
-  void _scheduleRetry() {
-    _retryTimer?.cancel();
+  void _scheduleRetry(_Lane lane) {
+    lane.retryTimer?.cancel();
     // 5 с, 10, 20, 40 … максимум 5 минут.
-    final factor = 1 << (_consecutiveFailures.clamp(1, 7) - 1);
+    final factor = 1 << (lane.failures.clamp(1, 7) - 1);
     final delay = _baseRetry * factor;
-    _retryTimer = Timer(delay > _maxRetry ? _maxRetry : delay, _processNext);
+    lane.retryTimer = Timer(delay > _maxRetry ? _maxRetry : delay, _processNext);
+  }
+
+  /// Связь с 4sell подтвердилась (например, прошёл опрос результатов):
+  /// если какая-то полоса ждёт повтора — отправляем сразу.
+  void networkBack() {
+    if (_lanes.any((l) => l.failures > 0) && _queue.any((j) => !j.failed)) kick();
   }
 
   /// Принудительно попробовать сейчас (например, появилась сеть).
   void kick() {
-    _consecutiveFailures = 0;
+    for (final l in _lanes) {
+      l.failures = 0;
+    }
     unawaited(_processNext());
   }
 
@@ -230,7 +244,13 @@ class RecordingUploadQueue {
     };
   }
 
+  /// Для тестов: подменить отправку в 4sell.
+  @visibleForTesting
+  Future<FsResponse> Function(RecordingJob job)? sendOverride;
+
   Future<FsResponse> _send(RecordingJob job) async {
+    final override = sendOverride;
+    if (override != null) return override(job);
     final diag = _diagCtx(job);
     switch (job.kind) {
       case 'open':
@@ -261,17 +281,52 @@ class RecordingUploadQueue {
 
   void _noteFailure(String error) {
     lastError.value = error;
-    link.value = _consecutiveFailures >= 3 ? FsLink.down : FsLink.retrying;
+    final worst = _lanes.map((l) => l.failures).reduce((a, b) => a > b ? a : b);
+    link.value = worst >= 3 ? FsLink.down : FsLink.retrying;
+  }
+
+  _Lane _laneOf(RecordingJob j) => j.kind == 'chunk' ? _audio : _control;
+
+  /// Можно ли отправлять задачу сейчас (по порядку относительно другой полосы):
+  /// - кусок — только после open своей консультации и после basket_changed,
+  ///   поставленного раньше куска (поток новой корзины начинается с события);
+  /// - complete — только после всех кусков своей консультации;
+  /// - события и open друг за другом идут по порядку своей полосы.
+  bool _ready(RecordingJob job, int idx) => readyToSend(_queue, idx);
+
+  @visibleForTesting
+  static bool readyToSend(List<RecordingJob> queue, int idx) {
+    final job = queue[idx];
+    for (var i = 0; i < idx; i++) {
+      final j = queue[i];
+      if (j.failed || j.consultationId != job.consultationId) continue;
+      if (job.kind == 'chunk') {
+        if (j.kind == 'open') return false;
+        if (j.kind == 'event' && j.body?['type'] == 'basket_changed') return false;
+      } else if (job.kind == 'complete') {
+        if (j.kind == 'chunk') return false;
+      }
+    }
+    return true;
   }
 
   Future<void> _processNext() async {
-    if (_processing) return;
-    final idx = _queue.indexWhere((j) => !j.failed);
-    if (idx < 0) return;
+    for (final lane in _lanes) {
+      unawaited(_processLane(lane));
+    }
+  }
 
-    _processing = true;
-    _retryTimer?.cancel();
+  Future<void> _processLane(_Lane lane) async {
+    if (lane.busy) return;
+    // Первая неотправленная задача своей полосы; если её ещё нельзя
+    // отправлять — ждём (порядок внутри полосы не нарушаем).
+    final idx = _queue.indexWhere((j) => !j.failed && _laneOf(j) == lane);
+    if (idx < 0) return;
     final job = _queue[idx];
+    if (!_ready(job, idx)) return;
+
+    lane.busy = true;
+    lane.retryTimer?.cancel();
     var again = false;
 
     try {
@@ -282,8 +337,16 @@ class RecordingUploadQueue {
           try { await File(job.filePath!).delete(); } catch (_) {}
         }
         _queue.remove(job);
-        _consecutiveFailures = 0;
-        link.value = FsLink.ok;
+        lane.failures = 0;
+        // Связь есть — другая полоса не должна досиживать свою паузу.
+        for (final other in _lanes) {
+          if (!identical(other, lane) && other.failures > 0) {
+            other.failures = 0;
+            other.retryTimer?.cancel();
+            again = true;
+          }
+        }
+        if (_lanes.every((l) => l.failures == 0)) link.value = FsLink.ok;
         await _persist();
         try {
           onDelivered?.call(job, r);
@@ -319,21 +382,31 @@ class RecordingUploadQueue {
         again = true;
       } else {
         debugPrint('4sell: ${job.kind} ${job.id} не ушёл, повторю ($e)');
-        _consecutiveFailures++;
+        lane.failures++;
         _noteFailure(e.message);
         await _persist();
-        _scheduleRetry();
+        _scheduleRetry(lane);
       }
     } catch (e) {
       job.lastError = e.toString();
       debugPrint('4sell: ${job.kind} ${job.id} ошибка, повторю ($e)');
-      _consecutiveFailures++;
+      lane.failures++;
       _noteFailure(e.toString());
       await _persist();
-      _scheduleRetry();
+      _scheduleRetry(lane);
     } finally {
-      _processing = false;
+      lane.busy = false;
+      // Отправка в одной полосе может открыть дорогу другой (open → куски,
+      // последний кусок → complete), поэтому будим обе.
       if (again) unawaited(_processNext());
     }
   }
+}
+
+class _Lane {
+  _Lane(this.name);
+  final String name;
+  bool busy = false;
+  int failures = 0;
+  Timer? retryTimer;
 }

@@ -12,6 +12,7 @@ import 'package:offlinesvet/common/call_recording_service.dart';
 import 'package:offlinesvet/recording/recording_stage_aware.dart';
 import 'package:offlinesvet/recording/assist_overlay.dart';
 import 'package:offlinesvet/recording/diag_log.dart';
+import 'package:offlinesvet/recording/consultation_results.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -36,7 +37,7 @@ void main() async {
   // Неотправленное в 4sell с прошлого запуска; затем закрываем
   // консультацию, если приложение закрыли посреди записи.
   // Журнал совместного теста 4sell — включается в Меню → «Диагностика 4sell».
-  DiagLog.instance.load();
+  DiagLog.instance.load().then((_) => ConsultationResults.instance.loadFinals());
   RecordingUploadQueue.instance.restore().then(
       (_) => CallRecordingService.instance.recoverInterruptedSession());
 

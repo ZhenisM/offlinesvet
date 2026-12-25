@@ -2,6 +2,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:offlinesvet/common/call_recording_service.dart';
+import 'package:offlinesvet/recording/consultation_results.dart';
 import 'package:offlinesvet/recording/diag_log.dart';
 
 /// Меню → «Диагностика 4sell»: включить журнал совместного теста и
@@ -32,6 +33,12 @@ class _FsDiagScreenState extends State<FsDiagScreen> {
   String _cid(File f) {
     final name = f.uri.pathSegments.last;
     return name.replaceFirst('abis_', '').replaceFirst('.jsonl', '');
+  }
+
+  String _time(DateTime d) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    final l = d.toLocal();
+    return '${two(l.day)}.${two(l.month)} ${two(l.hour)}:${two(l.minute)}';
   }
 
   String _when(File f) {
@@ -100,6 +107,24 @@ class _FsDiagScreenState extends State<FsDiagScreen> {
             const SizedBox(height: 12),
             Text('Идёт консультация: $current', style: const TextStyle(fontSize: 13)),
           ],
+          ValueListenableBuilder<List<FsFinal>>(
+            valueListenable: ConsultationResults.instance.finals,
+            builder: (context, finals, _) => finals.isEmpty
+                ? const SizedBox.shrink()
+                : Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    const SizedBox(height: 20),
+                    const Text('Итоги консультаций (сохранены на устройстве)',
+                        style: TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 8),
+                    for (final f in finals.take(5))
+                      Text(
+                        '${f.cid.substring(0, f.cid.length < 8 ? f.cid.length : 8)}… · ${f.status ?? '—'} · '
+                        'результат v${f.resultVersion ?? '?'} · подсказок ${f.hints.length} · '
+                        'полей ${f.fields.length} · ${_time(f.savedAt)}',
+                        style: const TextStyle(fontSize: 12.5),
+                      ),
+                  ]),
+          ),
           const SizedBox(height: 20),
           const Text('Журналы консультаций', style: TextStyle(fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),

@@ -201,6 +201,7 @@ class RecordingApi {
         'next_cursor': b['next_cursor'],
         if (r.code != null) 'error_code': r.code,
         'results': res is List ? res.whereType<Map>().map(safeResult).toList() : null,
+        if (b['review_state'] is Map) 'review_state': safeReviewState(b['review_state'] as Map),
       });
       return;
     }
@@ -214,6 +215,8 @@ class RecordingApi {
       'status': b['status'],
       'acknowledged_cursor': b['acknowledged_cursor'],
       if (r.code != null) 'error_code': r.code,
+      // Какие поля 4sell счёл ошибочными — только имена, без текстов и значений.
+      if (b['errors'] is Map) 'error_fields': (b['errors'] as Map).keys.map((k) => k.toString()).toList(),
       if (b['next_missing_event_seq'] != null) 'next_missing_event_seq': b['next_missing_event_seq'],
       if (b['field_versions_match'] != null) 'field_versions_match': b['field_versions_match'],
     });
@@ -246,5 +249,32 @@ class RecordingApi {
                     })
                 .toList()
             : null,
+        if (r['stale_proposals'] is List)
+          'stale_proposals': (r['stale_proposals'] as List)
+              .whereType<Map>()
+              .map((c) => {'field': c['field'], 'proposal_id': c['proposal_id']})
+              .toList(),
+        if (r['proposal_decision'] is Map)
+          'proposal_decision': {
+            for (final k in const ['field', 'proposal_id', 'decision', 'base_field_version', 'field_version', 'source'])
+              k: (r['proposal_decision'] as Map)[k],
+          },
+      };
+
+  /// review_state без значений: по каждому полю — версия, защита, актуальное
+  /// предложение.
+  static Map<String, dynamic> safeReviewState(Map rs) => {
+        'basket_id': rs['basket_id'],
+        'context_revision': rs['context_revision'],
+        'fields': {
+          if (rs['fields'] is Map)
+            for (final e in (rs['fields'] as Map).entries)
+              if (e.value is Map &&
+                  ((e.value as Map)['proposal_id'] != null || (e.value as Map)['protected'] == true))
+                e.key.toString(): {
+                  for (final k in const ['field_version', 'protected', 'source', 'disposition', 'proposal_id'])
+                    k: (e.value as Map)[k],
+                },
+        },
       };
 }

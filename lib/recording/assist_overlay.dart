@@ -408,6 +408,19 @@ class _HintTile extends StatelessWidget {
             ],
           ),
         ),
+        // API 1.1: менеджер может закрыть подсказку анкеты (hint_dismissed).
+        if (CallRecordingService.instance.proposalWorkflow && h.dismissible)
+          PopupMenuButton<bool>(
+            tooltip: 'Закрыть подсказку',
+            padding: EdgeInsets.zero,
+            icon: const Icon(Icons.close, size: 18, color: Colors.black45),
+            onSelected: (notNeeded) =>
+                ConsultationResults.instance.dismissHint(h, notNeeded: notNeeded),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: false, child: Text('Скрыть')),
+              PopupMenuItem(value: true, child: Text('Не нужно спрашивать')),
+            ],
+          ),
       ],
     ),
   );
@@ -436,13 +449,30 @@ class _ProposalCard extends StatelessWidget {
             style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
           ),
           const SizedBox(height: 2),
+          if (p.onlyRemoves) ...[
+            // Отмена выбора: показываем, ЧТО будет убрано, а не «—».
+            Text(
+              p.removed.isNotEmpty
+                  ? 'Убрать выбор: ${p.removed.join(', ')}'
+                  : (p.oldValue != null ? 'Убрать выбор: ${fsDisplay(p.oldValue)}' : 'Убрать выбор'),
+              style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Color(0xFFC62828)),
+            ),
+            Text(
+              p.clears ? 'Поле станет пустым' : 'Останется: ${fsDisplay(p.value)}',
+              style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
+            ),
+            if (p.protectedField)
+              Text('Сейчас введено вручную', style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+          ] else
           Text(
             fsDisplay(p.value),
             style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
           ),
-          if (p.oldValue != null)
+          if (p.oldValue != null && !p.onlyRemoves)
             Text(
-              'Сейчас: ${fsDisplay(p.oldValue)}',
+              p.protectedField
+                  ? 'Сейчас: ${fsDisplay(p.oldValue)} (введено вручную)'
+                  : 'Сейчас: ${fsDisplay(p.oldValue)}',
               style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
             ),
           if (!formOpen)
@@ -462,14 +492,10 @@ class _ProposalCard extends StatelessWidget {
               ),
               TextButton(
                 onPressed: () {
-                  final ok = r.accept(p);
-                  if (!ok) {
+                  final error = r.accept(p);
+                  if (error != null) {
                     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                          'Не удалось подставить значение в анкету',
-                        ),
-                      ),
+                      SnackBar(content: Text(error)),
                     );
                   }
                 },

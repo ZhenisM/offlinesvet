@@ -79,6 +79,9 @@ class CallRecordingService {
     _inactivityChecker = Timer.periodic(const Duration(seconds: 30), (_) => _checkInactivity());
     _queue.onDelivered = (job, r) {
       if (job.kind == 'open') ConsultationResults.instance.watch(job.consultationId, job.token);
+      // API 1.1: после 202 на событие сразу запрашиваем результаты, не
+      // дожидаясь периодического опроса.
+      if (job.kind == 'event') ConsultationResults.instance.pollNow();
       if (job.kind == 'complete') {
         ConsultationResults.instance.onCompleted(job.consultationId, r.body);
         final b = job.body ?? const {};
@@ -93,9 +96,16 @@ class CallRecordingService {
         });
       }
     };
+    _queue.onRejected = _onQueueRejected;
   }
 
   static final CallRecordingService instance = CallRecordingService._();
+
+  void _onQueueRejected(RecordingJob job, String error) {
+    // 409/422 на событие: 4sell не принял правку или решение — перечитываем
+    // состояние (review_state), чтобы экран не расходился с сервером.
+    if (job.kind == 'event') ConsultationResults.instance.pollNow();
+  }
 
   static const _activeKey = 'fs_active_consultation';
 
@@ -124,11 +134,17 @@ class CallRecordingService {
   final List<_Stream> _streams = [];
   int _eventSeq = 0;
   final Map<String, Map<String, FsFieldState>> _fieldsByBasket = {};
+  /// Клиент каждой корзины консультации. При возврате к корзине (Р3:
+  /// А → Б → А) уходит тот же customer_id, что и в первый раз: 4sell
+  /// связывает корзину с клиентом и иначе отвечает 409 context_conflict.
+  final Map<String, String> _customerByBasket = {};
   String? _stage;
   int _chunkSeconds = RecordingConfig.defaultChunkSeconds;
   int _chunkBytes = 0;
   bool _starting = false;
   bool _stopping = false;
+  /// Консультация открыта в режиме подтверждений API 1.1.
+  bool _proposalWorkflow = false;
 
   // --- поток и нарезка
   StreamSubscription<Uint8List>? _sub;
@@ -150,6 +166,10 @@ class CallRecordingService {
   String? get currentBasketId => isRecording.value ? _basketId : null;
   int get contextRevision => _revision;
   String get employeeId => _employeeId;
+
+  /// Текущая консультация в режиме подтверждений (API 1.1,
+  /// proposal_workflow=true): решения менеджера — proposal_decided.
+  bool get proposalWorkflow => isRecording.value && _proposalWorkflow;
 
   /// Поля анкеты текущей корзины (только чтение).
   Map<String, FsFieldState> get fieldStates =>
@@ -222,6 +242,7 @@ class CallRecordingService {
       _chunkBytes = _chunkSeconds * RecordingConfig.bytesPerSecond;
 
       _cid = newUuidV4();
+      _proposalWorkflow = RecordingConfig.proposalWorkflow;
       _startedAt = DateTime.now();
       _revision = 1;
       _cartId = (cartId != null && cartId.isNotEmpty) ? cartId : null;
@@ -235,6 +256,9 @@ class CallRecordingService {
       _fieldsByBasket
         ..clear()
         ..[_basketId] = _initialFields();
+      _customerByBasket
+        ..clear()
+        ..[_basketId] = _customerId;
       _stage = stage ?? (trigger.contains('lead_form') ? stageClientData : null);
       _buf.clear();
       _audioStartAt = null;
@@ -284,6 +308,7 @@ class CallRecordingService {
           'stage': _apiStage(_stage) ?? 'start',
           'recording_state': 'recording',
           'fields': _fieldsApi(_fields),
+          if (_proposalWorkflow) 'proposal_workflow': true,
         },
       ));
       await _saveActive();
@@ -298,6 +323,7 @@ class CallRecordingService {
         'recording_state': 'recording',
         'trigger': trigger,
         'stream_id': _curStream.streamId,
+        'proposal_workflow': _proposalWorkflow,
       });
       debugPrint('4sell: консультация $_cid открыта ($trigger), корзина $_basketId');
       return true;
@@ -410,9 +436,11 @@ class CallRecordingService {
     _streams.clear();
     _eventSeq = 0;
     _fieldsByBasket.clear();
+    _customerByBasket.clear();
     _totalBytes = 0;
     _audioStartAt = null;
     _stage = null;
+    _proposalWorkflow = false;
     isRecording.value = false;
     fieldsRev.value++;
     final prefs = await SharedPreferences.getInstance();
@@ -551,7 +579,9 @@ class CallRecordingService {
       'type': type,
       ...fields,
     };
-    if (type != 'field_updated') {
+    // В журнал как смена контекста — только этап, корзина и запись;
+    // правки и решения менеджера пишутся как field_changed.
+    if (const {'stage_changed', 'basket_changed', 'recording_state_changed'}.contains(type)) {
       DiagLog.instance.log('context_changed', cid, {
         'basket_id': _basketId,
         'context_revision': _revision,
@@ -606,12 +636,18 @@ class CallRecordingService {
     _revision++;
     _cartId = newCartId;
     _basketId = newCartId != null ? _safeId(newCartId, _pendingBasket()) : _pendingBasket();
-    _customerId = newCartId != null ? _customerKey(customer) : 'unknown';
+    final freshCustomer = newCartId != null ? _customerKey(customer) : 'unknown';
+    final knownCustomer = _customerByBasket[_basketId];
+    _customerId = knownCustomer ?? freshCustomer;
+    _customerByBasket[_basketId] = _customerId;
     // Даже возврат к прежней корзине — новый поток (новая ревизия контекста).
     _streams.add(_Stream(_basketId, 's$_revision'));
+    // Возврат к корзине, которая уже была в этой консультации (Р3: А → Б → А):
+    // берём её прежние поля и версии, а не пустую анкету — иначе 4sell
+    // получит версии 1 для полей, которые у него уже выше.
     _fieldsByBasket[_basketId] = carryFields
         ? {for (final e in oldFields.entries) e.key: e.value.copy()}
-        : _initialFields();
+        : (_fieldsByBasket[_basketId] ?? _initialFields());
     _stage = carryStage ? oldStage : null;
 
     _event('basket_changed', {
@@ -623,6 +659,8 @@ class CallRecordingService {
       'new_context_revision': _revision,
       'new_stream_id': _curStream.streamId,
       'fields_carried': carryFields,
+      'basket_seen_before': knownCustomer != null,
+      if (knownCustomer != null) 'customer_changed_since': knownCustomer != freshCustomer,
     });
     if (_stage != null) {
       _event('stage_changed', {'stage': _apiStage(_stage)}, diag: {'prev_stage': null, 'new_stage': _apiStage(_stage)});
@@ -728,7 +766,9 @@ class CallRecordingService {
       'source': st.source,
       'action': action,
       'proposal_id': proposalId,
-      'event_seq': (action == 'manual_edit' || action == 'cleared' || action == 'confirmed') ? _eventSeq : null,
+      'event_seq': const {'manual_edit', 'cleared', 'confirmed', 'accepted', 'rejected'}.contains(action)
+          ? _eventSeq
+          : null,
     });
   }
 
@@ -775,6 +815,57 @@ class CallRecordingService {
     });
     _logField(key, st, 'confirmed', proposalId: proposalId);
     fieldsRev.value++;
+  }
+
+  /// API 1.1: решение менеджера по предложению 4sell — событие
+  /// proposal_decided без собственного значения. В обоих случаях версия
+  /// поля +1; при отказе прежнее значение остаётся. false — версия поля уже
+  /// не совпадает с base_field_version (предложение устарело).
+  bool decideProposal(String key, String proposalId, int baseVersion, {required bool accepted, Object? value}) {
+    if (!isRecording.value || _cid == null) return false;
+    final st = _fields[key];
+    if (st == null || st.version != baseVersion) return false;
+    if (accepted) {
+      if (!fsValueValid(key, value)) return false;
+      st
+        ..value = value
+        ..source = 'confirmed';
+    }
+    st
+      ..version = baseVersion + 1
+      ..author = _employeeId;
+    _event('proposal_decided', {
+      'author': _employeeId,
+      'field': key,
+      'proposal_id': proposalId,
+      'base_field_version': baseVersion,
+      'field_version': st.version,
+      'decision': accepted ? 'accepted' : 'rejected',
+    });
+    _logField(key, st, accepted ? 'accepted' : 'rejected', proposalId: proposalId);
+    fieldsRev.value++;
+    return true;
+  }
+
+  /// API 1.1: менеджер закрыл подсказку анкеты (hint_dismissed).
+  /// [action]: closed | not_needed.
+  bool dismissHint(String resultId, String hintCode, String action) {
+    if (!isRecording.value || _cid == null) return false;
+    _event('hint_dismissed', {
+      'author': _employeeId,
+      'result_id': resultId,
+      'hint_code': hintCode,
+      'action': action,
+    });
+    DiagLog.instance.log('hint_dismissed', _cid, {
+      'basket_id': _basketId,
+      'context_revision': _revision,
+      'code': hintCode,
+      'result_id': resultId,
+      'action': action,
+      'event_seq': _eventSeq,
+    });
+    return true;
   }
 
   // ===================================================================
