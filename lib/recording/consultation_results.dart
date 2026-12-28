@@ -56,8 +56,15 @@ class FsProposal {
     required this.disposition,
     required this.hidden,
     this.protectedField = false,
+    this.reviewOf,
+    this.reviewedValue,
   });
   final String field;
+  /// review_of_proposal_id: эта карточка пересматривает прежнюю.
+  final String? reviewOf;
+  /// Значение пересматриваемой карточки (С2: «Торшеры» ещё не приняты,
+  /// а 4sell уже предлагает их убрать — показываем, что именно убираем).
+  final Object? reviewedValue;
   final String proposalId;
   final Object? value;
   final Object? oldValue;
@@ -79,13 +86,15 @@ class FsProposal {
   /// Варианты, которые предложение убирает из текущего выбора (для
   /// множественных полей: было «Стены, Пол» → стало «Пол»).
   List<String> get removed {
-    final old = oldValue;
+    final old = isEmptyValue(oldValue) && reviewedValue != null ? reviewedValue : oldValue;
     if (old is! List) return const [];
     final now = value is List ? (value as List).map((e) => e.toString()).toSet() : <String>{};
     return [for (final o in old) if (!now.contains(o.toString())) o.toString()];
   }
 
   /// Предложение только убирает варианты, ничего не добавляя.
+  static bool isEmptyValue(Object? v) => v == null || (v is List && v.isEmpty) || (v is String && v.isEmpty);
+
   bool get onlyRemoves {
     final old = oldValue;
     if (clears) return true;
@@ -295,6 +304,8 @@ class ConsultationResults {
 
   /// Началась новая консультация — очищаем то, что видел менеджер.
   void begin(String cid) {
+    _parked.clear();
+    _shownValues.clear();
     _activeCid = cid;
     _review = const {};
     _closed.clear();
@@ -343,6 +354,45 @@ class ConsultationResults {
     proposals.value = const [];
     _setHints(const [], 'context_changed');
     scriptStage.value = null;
+    _restoreParked();
+  }
+
+  /// Предложения, пришедшие по другой корзине этой консультации (Р3: ответ
+  /// по А пришёл, пока открыта Б). На экран Б они не попадают; при возврате
+  /// в А показываются с исходными ID, актуальность сверяется по review_state.
+  final Map<String, Map<String, ({Map<String, dynamic> change, Map<String, dynamic> res})>> _parked = {};
+
+  void _park(String cid, Map<String, dynamic> res) {
+    final basket = res['basket_id']?.toString() ?? '';
+    final changes = res['field_changes'];
+    if (basket.isEmpty || changes is! List) return;
+    final byField = _parked.putIfAbsent(basket, () => {});
+    for (final c in changes.whereType<Map<String, dynamic>>()) {
+      final f = c['field']?.toString();
+      if (f != null) byField[f] = (change: c, res: res);
+    }
+  }
+
+  /// proposal_id → предложенное значение показанных карточек (для пересмотра).
+  final Map<String, Object?> _shownValues = {};
+
+  void _restoreParked() {
+    final cid = _activeCid;
+    final basket = _svc.currentBasketId;
+    if (cid == null || basket == null) return;
+    final parked = _parked.remove(basket);
+    if (parked == null) return;
+    for (final e in parked.values) {
+      DiagLog.instance.log('proposal_restored', cid, {
+        ..._ctx(),
+        'result_id': e.res['result_id'],
+        'result_version': e.res['result_version'],
+        'result_context_revision': e.res['context_revision'],
+        'field': e.change['field'],
+        'proposal_id': e.change['proposal_id'],
+      });
+      _processChange(e.change, cid, e.res);
+    }
   }
 
   void attachForm(FsFormTarget form) => _form = form;
@@ -511,12 +561,23 @@ class ConsultationResults {
       return;
     }
     if (res['basket_id']?.toString() != _svc.currentBasketId) {
+      // Подсказки чужой корзины не показываем, предложения — сохраняем за
+      // ней до возврата.
       _skip(w.cid, res, 'other_basket');
+      _park(w.cid, res);
       return;
     }
     final rev = (res['context_revision'] as num?)?.toInt();
     if (rev != null && rev != _svc.contextRevision) {
+      // Та же корзина, прежняя ревизия (вернулись в А после Б): подсказки
+      // устарели, а предложения проверяются по версии поля и review_state.
       _skip(w.cid, res, 'stale_revision');
+      final changes = res['field_changes'];
+      if (changes is List) {
+        for (final c in changes.whereType<Map<String, dynamic>>()) {
+          _processChange(c, w.cid, res);
+        }
+      }
       return;
     }
 
@@ -623,7 +684,12 @@ class ConsultationResults {
     if (st.version != base) {
       return drop('stale_field_version', {'base_field_version': base, 'field_version': st.version});
     }
-    if (fsCanon(st.value) == fsCanon(value)) return drop('same_value');
+    final reviewOf = c['review_of_proposal_id']?.toString();
+    // API 1.1: пересмотр непринятой карточки (С2: «Торшеры» → «Убрать выбор»)
+    // показываем, даже если поле уже совпадает с предложением, — решение по
+    // нему ждёт 4sell.
+    final isReview = _svc.proposalWorkflow && reviewOf != null && reviewOf.isNotEmpty;
+    if (!isReview && fsCanon(st.value) == fsCanon(value)) return drop('same_value');
 
     final disposition = c['disposition']?.toString() ?? 'needs_confirmation';
     final form = _form;
@@ -656,7 +722,10 @@ class ConsultationResults {
       disposition: disposition,
       hidden: !visible,
       protectedField: protectedField,
+      reviewOf: isReview ? reviewOf : null,
+      reviewedValue: isReview ? _shownValues[reviewOf] : null,
     );
+    _shownValues[proposalId] = value;
     proposals.value = [p, ...proposals.value.where((x) => x.field != key)];
     DiagLog.instance.log('proposal_shown', cid, {
       ..._ctx(),
@@ -667,6 +736,8 @@ class ConsultationResults {
       'base_field_version': base,
       'disposition': disposition,
       'protected': protectedField,
+      if (c['review_of_proposal_id'] != null) 'review_of_proposal_id': c['review_of_proposal_id'],
+      'only_removes': p.onlyRemoves,
     });
   }
 

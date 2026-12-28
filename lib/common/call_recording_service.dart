@@ -616,7 +616,12 @@ class CallRecordingService {
   ///   чтобы один кусок не смешивал двух покупателей.
   Future<void> onActiveCartChanged(String newCartId) async {
     if (!isRecording.value || newCartId.isEmpty || newCartId == _cartId || _stopping) return;
-    final bind = _cartId == null;
+    // Запись шла без корзины (анкета нового клиента) и выбрана корзина,
+    // которой ещё не было в консультации, — это тот же покупатель, анкета
+    // переносится. Возврат к корзине, уже бывшей в консультации (Р3:
+    // А → анкета Б → А), — это другой покупатель, анкета Б не переносится.
+    final seen = _customerByBasket.containsKey(_safeId(newCartId, _pendingBasket()));
+    final bind = _cartId == null && !seen;
     await _switchBasket(newCartId, carryFields: bind, carryStage: true);
   }
 

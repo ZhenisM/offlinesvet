@@ -246,6 +246,7 @@ class RecordingApi {
                       'base_field_version': c['base_field_version'],
                       'disposition': c['disposition'],
                       'evidence_chunk_ids': c['evidence_chunk_ids'],
+                      if (c['review_of_proposal_id'] != null) 'review_of_proposal_id': c['review_of_proposal_id'],
                     })
                 .toList()
             : null,

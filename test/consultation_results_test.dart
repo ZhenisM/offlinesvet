@@ -87,4 +87,14 @@ void main() {
     expect(p(['Торшеры'], null).onlyRemoves, isFalse);
     expect(p(['Люстры'], ['Торшеры']).onlyRemoves, isFalse);
   });
+
+  test('С2: отмена непринятой карточки показывает, что убираем', () {
+    final p = FsProposal(
+        field: 'goods', proposalId: 'p2', value: null, oldValue: const [],
+        baseVersion: 1, disposition: 'needs_confirmation', hidden: false,
+        reviewOf: 'p1', reviewedValue: const ['Торшеры']);
+    expect(p.onlyRemoves, isTrue);
+    expect(p.clears, isTrue);
+    expect(p.removed, ['Торшеры']);
+  });
 }

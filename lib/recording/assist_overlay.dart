@@ -454,7 +454,9 @@ class _ProposalCard extends StatelessWidget {
             Text(
               p.removed.isNotEmpty
                   ? 'Убрать выбор: ${p.removed.join(', ')}'
-                  : (p.oldValue != null ? 'Убрать выбор: ${fsDisplay(p.oldValue)}' : 'Убрать выбор'),
+                  : (!FsProposal.isEmptyValue(p.oldValue)
+                      ? 'Убрать выбор: ${fsDisplay(p.oldValue)}'
+                      : (p.reviewedValue != null ? 'Убрать выбор: ${fsDisplay(p.reviewedValue)}' : 'Убрать выбор')),
               style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: Color(0xFFC62828)),
             ),
             Text(
